@@ -21,7 +21,7 @@ iLogView — instalacja na Linuksie przez Docker
 Domyślny katalog: ~/ilogview. Domyślny projekt Docker: ilogview.
 --check sprawdza wymagania hosta i wypisuje wszystkie wykryte braki.
 --release (również --version) wybiera opublikowaną wersję, np. 0.1.0-beta.25.
-Bez numeru pobierane jest najnowsze wydanie z GitHub Releases.
+Przy pierwszej instalacji lub --update bez numeru pobierane jest najnowsze wydanie.
 --update aktualizuje istniejącą instalację z zachowaniem hasła, danych i wolumenów.
 Przykład instalacji: bash ~/Pobrane/install.sh --url http://192.168.1.50:8080
 Przykład aktualizacji: bash ~/ilogview/install.sh --update
@@ -83,7 +83,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
@@ -226,8 +225,9 @@ def safe_path(name):
             and not any(ord(char) < 32 or ord(char) == 127 for char in name),
             'Niebezpieczna ścieżka wewnątrz ZIP.')
     forbidden = {'.git', '.hg', '.svn', '.docker.env', '.docker-tls', '.docker-install.lock',
-                 '.ilogview-bootstrap', STATE, 'auth.json', 'node_modules', 'tests', 'storage', 'backups'}
-    require(not any(part.casefold() in forbidden or part.casefold().startswith('.env') for part in path.parts)
+                 '.ilogview-bootstrap', STATE, 'auth.json', 'node_modules', 'tests', 'backups'}
+    require(path.parts[0].casefold() != 'storage'
+            and not any(part.casefold() in forbidden or part.casefold().startswith('.env') for part in path.parts)
             and not re.search(r'\.(?:key|pem|p8|sqlite3?|db|log)(?:$|[.-])', path.name, re.I),
             'Niedozwolony plik w paczce ZIP.')
     return path
@@ -313,7 +313,8 @@ def fetch(requested, key):
     controls = {}
     for name in CONTROL_NAMES:
         path = application / name
-        require(path.stat().st_size <= 1024 * 1024, 'Plik sterujący wydania jest zbyt duży.')
+        limit = 8 * 1024**2 if name == 'release.json' else 1024**2
+        require(path.stat().st_size <= limit, 'Plik sterujący wydania jest zbyt duży.')
         controls[name] = base64.b64encode(path.read_bytes()).decode('ascii')
     print(json.dumps({'version': version, 'archive_sha256': digest(archive), 'controls': controls}))
 
