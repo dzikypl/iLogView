@@ -41,19 +41,32 @@ The installer prints the web panel URL and port. Open that URL and sign in as `a
 
 ## Update
 
-The default installation directory is `~/ilogview`. Run the installed script to update to the latest release.
+The default installation directory is `~/ilogview`. Run the update from your home directory. Activation replaces the installation directory, so a terminal inside it can lose its working directory.
 
 ```bash
-bash ~/ilogview/install.sh --update
+cd "$HOME" && bash "$HOME/ilogview/install.sh" --update
 ```
 
 To select a specific release, pass its version.
 
 ```bash
-bash ~/ilogview/install.sh --update 0.1.0-beta.26
+cd "$HOME" && bash "$HOME/ilogview/install.sh" --update 0.1.0-beta.26
 ```
 
 Updates keep your admin password, data, and Docker volumes. The installer rejects downgrades.
+
+If an earlier update stopped with `getwd` or a working directory error, leave the old directory and retry with the current installer. You can retry even if the new release files are already in place.
+
+```bash
+cd "$HOME" && (
+    ilogview_installer=$(mktemp /tmp/ilogview-update.XXXXXXXX) &&
+    trap 'rm -f -- "$ilogview_installer"' EXIT &&
+    curl -fsSL -o "$ilogview_installer" https://raw.githubusercontent.com/dzikypl/iLogView/main/install.sh &&
+    bash "$ilogview_installer" --update --directory "$HOME/ilogview"
+)
+```
+
+For a custom installation directory, replace `"$HOME/ilogview"` with its absolute path.
 
 ## Modules
 
@@ -62,8 +75,8 @@ Open **Modules** (**Moduły** in Polish) in the web panel. From beta.26 the pane
 Use a different signed HTTPS catalog by setting `ILOGVIEW_CATALOG_URL` when you run the installer. The choice is saved for future updates. Passing an empty value selects the signed catalog bundled with Core.
 
 ```bash
-ILOGVIEW_CATALOG_URL=https://catalog.example/catalog.json bash ~/ilogview/install.sh --update
-ILOGVIEW_CATALOG_URL= bash ~/ilogview/install.sh --update
+cd "$HOME" && ILOGVIEW_CATALOG_URL=https://catalog.example/catalog.json bash "$HOME/ilogview/install.sh" --update
+cd "$HOME" && ILOGVIEW_CATALOG_URL= bash "$HOME/ilogview/install.sh" --update
 ```
 
 On an installed beta.26 system, you can switch to the bundled catalog without downloading a Core release.

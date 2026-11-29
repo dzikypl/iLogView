@@ -28,7 +28,7 @@ Run the first install in a terminal to set the admin password.
 Requirements include Bash, Python 3.9+, curl, a local Docker Engine, Compose 2.20+, and Buildx.
 
 Install example: bash ~/Downloads/install.sh --url http://192.168.1.50:8080
-Update example:  bash ~/ilogview/install.sh --update
+Update example:  cd "$HOME" && bash "$HOME/ilogview/install.sh" --update
 HELP
 }
 
@@ -570,7 +570,8 @@ fi
 if [[ ! -f "$destination/.docker.env" && ( ! -t 0 || ! -t 1 ) ]]; then
     fail 'Run the first install in a terminal to set the admin password.'
 fi
-mkdir -p -- "$(dirname -- "$destination")"
+destination_parent=$(dirname -- "$destination")
+mkdir -p -- "$destination_parent"
 lock="$destination.install.lock"
 mkdir -- "$lock" 2>/dev/null || fail "Another installer may be running. If it was interrupted, check the remaining lock: $lock"
 work= volume=
@@ -585,7 +586,7 @@ finish() {
 trap finish EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-work=$(mktemp -d "${TMPDIR:-/tmp}/ilogview-install.XXXXXXXX")
+work=$(CDPATH= cd -P -- "${TMPDIR:-/tmp}" && mktemp -d "${PWD%/}/ilogview-install.XXXXXXXX")
 mkdir -- "$work/builder"
 write_helper
 
@@ -662,7 +663,10 @@ if [[ -z "$existing" ]]; then
 fi
 read -r image_id image_hash <<< "$existing"
 [[ "$image_id" =~ ^sha256:[a-f0-9]{64}$ && "$image_hash" == "$archive_hash" ]] || fail 'The Docker image does not match the verified archive.'
+# Activation can replace the directory that contains the caller's working directory.
+cd -P -- "$destination_parent"
 python3 "$work/builder/bootstrap.py" activate "$destination" "$work/controls.json" "$update" "$image_id" "$script_path"
-bash "$destination/runtime.sh" "${runtime_args[@]}"
+cd -P -- "$destination"
+bash ./runtime.sh "${runtime_args[@]}"
 printf '\niLogView %s — installation directory: %s\n' "$selected" "$destination"
 python3 "$work/builder/bootstrap.py" port "$destination"
