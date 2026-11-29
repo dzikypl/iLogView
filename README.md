@@ -2,7 +2,7 @@
 
 iLogView Core keeps a history of your HomeKit readings on a server you run. Pair the iLogView app on your iPhone or iPad to send data. Use the web panel to browse accessories and see how their readings change over time.
 
-The current test release is **v0.1.0-beta.25**. [View the prerelease](https://github.com/dzikypl/iLogView/releases/tag/v0.1.0-beta.25) · [Browse GitHub Releases](https://github.com/dzikypl/iLogView/releases).
+The current test release is **v0.1.0-beta.26**. [View the prerelease](https://github.com/dzikypl/iLogView/releases/tag/v0.1.0-beta.26) · [Browse GitHub Releases](https://github.com/dzikypl/iLogView/releases).
 
 ## Requirements
 
@@ -50,11 +50,26 @@ bash ~/ilogview/install.sh --update
 To select a specific release, pass its version.
 
 ```bash
-bash ~/ilogview/install.sh --update 0.1.0-beta.25
+bash ~/ilogview/install.sh --update 0.1.0-beta.26
 ```
 
 Updates keep your admin password, data, and Docker volumes. The installer rejects downgrades.
 
 ## Modules
 
-Open **Modules** (**Moduły** in Polish) in the web panel. Choose a package from the built-in catalog and install it there. [Browse the module packages](./modules/).
+Open **Modules** (**Moduły** in Polish) in the web panel. From beta.26 the panel checks the signed GitHub catalog for new modules and updates. Choose which packages to install or update. The Core installer keeps your current modules and their data. [Browse the module packages](./modules/).
+
+Use a different signed HTTPS catalog by setting `ILOGVIEW_CATALOG_URL` when you run the installer. The choice is saved for future updates. Passing an empty value selects the signed catalog bundled with Core.
+
+```bash
+ILOGVIEW_CATALOG_URL=https://catalog.example/catalog.json bash ~/ilogview/install.sh --update
+ILOGVIEW_CATALOG_URL= bash ~/ilogview/install.sh --update
+```
+
+On an installed beta.26 system, you can switch to the bundled catalog without downloading a Core release.
+
+```bash
+ILOGVIEW_CATALOG_URL= bash ~/ilogview/runtime.sh
+```
+
+Core reports a catalog error if a configured remote source is unavailable. Your installed modules still work.
