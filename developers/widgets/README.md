@@ -61,8 +61,8 @@ Dashboards scans the module's `src/` directory for `*Widget.php` files in `ILogV
 | Constant | What it defines |
 | --- | --- |
 | `TYPE` | The ID `example-battery-level`, which ties a saved tile to this class. |
-| `CATEGORY` | The existing `readings` category, labeled **Readings**. |
-| `ICON` | The existing `battery` icon. |
+| `CATEGORY` | Groups the widget in the gallery. Use `controls`, `readings`, `weather`, `clock`, `timers` or `layout`. This class appears in **Readings / Odczyty**. [Gallery labels and how to add a category](categories-and-icons.md#gallery-categories). |
+| `ICON` | Sets the default title icon of a new tile. `battery` is a built-in ID. [Built-in icon IDs](categories-and-icons.md#built-in-icons) · [Use your own PNG on the tile](categories-and-icons.md#use-your-own-png-on-the-tile) · [Set a gallery thumbnail](categories-and-icons.md#use-a-file-for-the-gallery-thumbnail). |
 | `ORDER` | Catalog sort order. `15` places the widget after the built-in value tile (`10`) and before the state tile (`20`). |
 | `NAME`, `DESCRIPTION` | English and Polish text for the gallery. |
 | `RENDERER` | `value` selects the built-in numeric readout and its markup. |
