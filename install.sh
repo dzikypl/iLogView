@@ -17,12 +17,14 @@ iLogView installer for Linux and Docker
                   [--tls self-signed|letsencrypt|external] [--email EMAIL]
                   [--https-port PORT] [--http-port PORT]
   bash install.sh --update [VERSION] [--directory DIRECTORY]
+  bash install.sh --rollback [--directory DIRECTORY]
 
 The default install directory is ~/ilogview. The default Docker project is ilogview.
 --check lists any missing host requirements.
 --release, also available as --version, selects a published version such as 0.1.0-beta.25.
-A fresh install or --update without a version downloads the latest release.
---update preserves the admin password, data, and Docker volumes.
+A fresh install or --update without a version selects the latest release.
+Upgrading requires confirmation in a terminal and offers a rollback backup.
+--rollback restores the previous release and replaces current data with the backup.
 
 Run the first install in a terminal to set the admin password.
 Requirements include Bash, Python 3.9+, curl, a local Docker Engine, Compose 2.20+, and Buildx.
@@ -66,7 +68,9 @@ check_host() {
         if [[ -z "$major" ]] || ! ((10#$major > 2 || (10#$major == 2 && 10#$minor >= 20))); then
             gaps+=("Docker Compose 2.20+")
         fi
-        docker buildx version >/dev/null 2>&1 || gaps+=("Docker Buildx")
+        if [[ "$rollback" == false ]]; then
+            docker buildx version >/dev/null 2>&1 || gaps+=("Docker Buildx")
+        fi
     fi
     if ((${#gaps[@]})); then
         printf 'Missing iLogView requirements:\n' >&2
@@ -83,8 +87,10 @@ write_helper() {
 from __future__ import annotations
 
 import base64
+import fcntl
 import hashlib
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
@@ -109,6 +115,7 @@ BUILD_HEADER = ('x-runtime: &runtime\n'
                 '  build:\n    context: .\n    dockerfile: Dockerfile\n')
 STATE = '.ilogview-public'
 RUNTIME = ('.docker.env', '.docker-tls')
+PHASES = {'prepared', 'ready', 'runtime', 'completed', 'rollback'}
 
 
 def require(condition, message):
@@ -392,11 +399,149 @@ def check_release(root, release, update, script):
     return release['version']
 
 
-def activate(root, release, update, image_id, script):
+def sync_path(path):
+    with path.open('rb') as stream:
+        os.fsync(stream.fileno())
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def sync_tree(root):
+    for path in root.rglob('*'):
+        if path.is_file():
+            sync_path(path)
+    for directory, _, _ in os.walk(root, topdown=False):
+        sync_directory(Path(directory))
+
+
+def operation_directory(root):
+    return root.with_name(root.name + '.install-update')
+
+
+def private_directory(path):
+    entry = path.lstat()
+    require(stat.S_ISDIR(entry.st_mode) and entry.st_uid == os.geteuid()
+            and stat.S_IMODE(entry.st_mode) == 0o700, 'Invalid installer operation directory.')
+
+
+def journal_load(root):
+    directory = operation_directory(root)
+    if not directory.exists() and not directory.is_symlink():
+        return None
+    private_directory(directory)
+    record = read_json(directory / 'state.json')
+    require(set(record) == {'phase', 'source', 'target', 'backup', 'archive', 'previous_snapshot'}
+            and record['phase'] in PHASES and record['backup'] in ('yes', 'no')
+            and (record['archive'] == '-' or SHA.fullmatch(record['archive']))
+            and isinstance(record['previous_snapshot'], str)
+            and '\n' not in record['previous_snapshot'],
+            'Invalid installer operation metadata.')
+    target = version_key(record['target'])
+    if record['source'] != '-':
+        require(version_key(record['source']) <= target, 'Invalid installer operation versions.')
+    return record
+
+
+def journal_write(root, phase, source, target, backup, archive, previous_snapshot):
+    directory = operation_directory(root)
+    existing = journal_load(root)
+    record = {'phase': phase, 'source': source, 'target': target, 'backup': backup,
+              'archive': archive, 'previous_snapshot': previous_snapshot}
+    if existing is None:
+        temporary = Path(tempfile.mkdtemp(prefix='.ilogview-operation-', dir=root.parent))
+    else:
+        require(all(existing[key] == record[key] for key in record if key != 'phase'),
+                'The pending installer operation has changed.')
+        temporary = directory
+    fd, filename = tempfile.mkstemp(prefix='.state-', dir=temporary)
+    try:
+        with os.fdopen(fd, 'w') as stream:
+            json.dump(record, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(filename, temporary / 'state.json')
+        sync_directory(temporary)
+        if existing is None:
+            temporary.rename(directory)
+            sync_directory(root.parent)
+    finally:
+        Path(filename).unlink(missing_ok=True)
+        if existing is None and temporary.exists():
+            shutil.rmtree(temporary)
+
+
+def journal_clear(root):
+    directory = operation_directory(root)
+    if journal_load(root) is None:
+        return
+    # Hide the operation atomically before disposing of any old controls.
+    with tempfile.TemporaryDirectory(prefix='.ilogview-completed-', dir=root.parent) as tmp:
+        directory.rename(Path(tmp) / 'operation')
+        sync_directory(root.parent)
+
+
+def operation_lock(root, descriptor):
+    entry = os.fstat(descriptor)
+    lock = root.with_name(root.name + '.install-operation.lock')
+    expected = lock.lstat()
+    require(stat.S_ISREG(entry.st_mode) and entry.st_uid == os.geteuid()
+            and stat.S_IMODE(entry.st_mode) == 0o600 and entry.st_nlink == 1
+            and (entry.st_dev, entry.st_ino) == (expected.st_dev, expected.st_ino),
+            'Invalid installer lock file.')
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise ValueError('Another installer is running for this installation.') from None
+    legacy = root.with_name(root.name + '.install.lock')
+    guard = root.with_name(root.name + '.install-operation.lock').name
+    if legacy.is_symlink() and os.readlink(legacy) == guard:
+        return
+    try:
+        legacy.symlink_to(guard)
+    except FileExistsError:
+        raise ValueError('An earlier installer may still be running. Check its lock at ' + str(legacy)) from None
+
+
+def recover_activation(root, script, record):
+    work = operation_directory(root) / 'activation'
+    if not work.exists() and not work.is_symlink():
+        return
+    private_directory(work)
+    previous = work / 'previous'
+    if not root.exists() and previous.exists():
+        state = current_installation(previous, script)
+        require((state['version'] if state else '-') == record['source'],
+                'The interrupted activation does not match the installer operation.')
+        previous.rename(root)
+        sync_directory(root.parent)
+    shutil.rmtree(work)
+    sync_directory(work.parent)
+
+
+def recover_runtime_lock(root):
+    lock = root / '.docker-install.lock'
+    if lock.exists() or lock.is_symlink():
+        require(root.is_dir() and not root.is_symlink(), 'Invalid installation directory.')
+        private_directory(lock)
+        lock.rmdir()
+
+
+def activate(root, release, update, image_id, script, managed_operation=False):
     version = check_release(root, release, update, script)
     require(image_id.startswith('sha256:') and SHA.fullmatch(image_id[7:]), 'Invalid Docker image ID.')
     require(set(release['controls']) == set(CONTROL_NAMES), 'The release control files are incomplete.')
-    work = Path(tempfile.mkdtemp(prefix='.ilogview-release-', dir=root.parent))
+    if managed_operation:
+        work = operation_directory(root) / 'activation'
+        work.mkdir(mode=0o700)
+        sync_directory(work.parent)
+    else:
+        work = Path(tempfile.mkdtemp(prefix='.ilogview-release-', dir=root.parent))
     stage = work / 'candidate'
     backup = work / 'previous'
     activated = False
@@ -428,7 +573,11 @@ def activate(root, release, update, image_id, script):
                         shutil.copytree(source, stage / name)
                     elif source.is_file():
                         shutil.copy2(source, stage / name)
+        sync_tree(stage)
+        if root.exists():
             root.rename(backup)
+            sync_directory(work)
+            sync_directory(root.parent)
         try:
             stage.rename(root)
         except BaseException:
@@ -439,9 +588,996 @@ def activate(root, release, update, image_id, script):
                     raise RuntimeError('Activation was interrupted. The previous files are saved in ' + str(backup)) from error
             raise
         activated = True
+        sync_directory(work)
+        sync_directory(root.parent)
     finally:
         if activated or not backup.exists():
             shutil.rmtree(work)
+
+
+# A slot is published by replacing its pointer after all snapshot files are durable.
+RB_VOLUMES = ('storage', 'database', 'config', 'modules', 'caddy_data', 'caddy_config')
+RB_SERVICES = ('app', 'modules', 'queue', 'reverb', 'live', 'caddy')
+RB_PROJECT = re.compile(r'[a-z0-9][a-z0-9_-]{0,50}')
+RB_GENERATION = re.compile(r'copy-[a-f0-9]{32}')
+RB_IMAGE = re.compile(r'sha256:[a-f0-9]{64}')
+RB_LABEL = 'com.docker.compose.'
+RB_RESTORE_LABEL = 'org.ilogview.rollback'
+
+
+class RollbackCaptureCancelled(RuntimeError):
+    pass
+
+
+def rb_private(path, directory=False):
+    import os
+
+    info = path.lstat()
+    require((stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode))
+            and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == (0o700 if directory else 0o600)
+            and (directory or info.st_nlink == 1), 'Unsafe rollback checkpoint path: ' + str(path))
+    return info
+
+
+def rb_exists(path):
+    return path.exists() or path.is_symlink()
+
+
+def rb_sync(path):
+    import os
+
+    with path.open('rb') as stream:
+        os.fsync(stream.fileno())
+
+
+def rb_sync_directory(path):
+    import os
+
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def rb_write(path, data):
+    import os
+
+    # Replacement keeps readers on an intact record if the process is interrupted.
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix='.write-', delete=False) as temporary:
+        temp = Path(temporary.name)
+        try:
+            temporary.write(data)
+            temporary.flush()
+            os.fsync(temporary.fileno())
+            temp.replace(path)
+            rb_sync_directory(path.parent)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def rb_write_json(path, value):
+    rb_write(path, (json.dumps(value, sort_keys=True) + '\n').encode())
+
+
+def rb_json(path):
+    rb_private(path)
+    return read_json(path)
+
+
+def rb_slot(root, create=False):
+    import os
+
+    require(root.is_absolute() and root.parent.resolve() == root.parent
+            and root != Path('/') and root != Path.home().resolve() and not root.is_symlink(),
+            'Choose a dedicated installation directory for rollback.')
+    slot = root.with_name(root.name + '.rollback')
+    identity = {'schema': 1, 'root': str(root), 'owner': os.geteuid()}
+    if not rb_exists(slot) and create:
+        candidate = Path(tempfile.mkdtemp(dir=root.parent, prefix='.ilogview-rollback-slot-'))
+        try:
+            rb_write_json(candidate / 'location.json', identity)
+            require(not rb_exists(slot), 'The rollback directory appeared while preparing the checkpoint.')
+            candidate.rename(slot)
+            rb_sync_directory(root.parent)
+        finally:
+            if candidate.exists():
+                shutil.rmtree(candidate)
+    if not rb_exists(slot):
+        return None
+    rb_private(slot, directory=True)
+    require(rb_json(slot / 'location.json') == identity, 'The rollback checkpoint belongs to a different installation directory.')
+    return slot
+
+
+def rb_command(arguments, *, cwd=None, env=None, stdin=None, stdout=None, allowed_failure=False, operation=None):
+    result = subprocess.run(arguments, cwd=cwd, env=env, stdin=stdin, stdout=stdout or subprocess.PIPE,
+                            stderr=subprocess.PIPE, check=False)
+    require(allowed_failure or result.returncode == 0,
+            'Docker operation failed: ' + (operation or ' '.join(arguments[:3])) + '.')
+    return result
+
+
+def rb_docker(*arguments, **kwargs):
+    return rb_command(['docker', *arguments], **kwargs)
+
+
+def rb_docker_json(*arguments):
+    return json.loads(rb_docker(*arguments).stdout)
+
+
+def rb_daemon():
+    daemon = rb_docker('info', '--format', '{{.ID}}').stdout.decode().strip()
+    require(re.fullmatch(r'[A-Za-z0-9:-]{8,128}', daemon) is not None, 'Could not identify the local Docker daemon.')
+    return daemon
+
+
+def rb_settings(root):
+    from urllib.parse import urlsplit
+    from ipaddress import IPv4Address
+
+    validate_runtime(root)
+    path = root / '.docker.env'
+    require(path.is_file() and path.stat().st_size <= 64 * 1024, 'Installation settings are missing or invalid.')
+    keys = {'COMPOSE_PROJECT_NAME', 'ILOGVIEW_URL', 'ILOGVIEW_PORT', 'ILOGVIEW_BIND', 'ILOGVIEW_APP_BIND',
+            'ILOGVIEW_TLS_MODE', 'ILOGVIEW_TLS_EMAIL', 'ILOGVIEW_HTTPS_PORT', 'ILOGVIEW_HTTP_PORT',
+            'ILOGVIEW_SECURE_COOKIE', 'ILOGVIEW_CATALOG_URL'}
+    values = {}
+    for line in path.read_text().splitlines():
+        if line and not line.startswith('#'):
+            key, equals, value = line.partition('=')
+            require(equals and key in keys and key not in values, 'Invalid installation settings for rollback.')
+            values[key] = value
+    project = values.get('COMPOSE_PROJECT_NAME', '')
+    url = values.get('ILOGVIEW_URL', '')
+    require(RB_PROJECT.fullmatch(project) and re.fullmatch(r'https?://(?:[A-Za-z0-9.-]+|\[[a-fA-F0-9:]+\])(?::[0-9]{1,5})?', url),
+            'Invalid Docker project or web address in the installation settings.')
+    parsed = urlsplit(url)
+    require(parsed.hostname and parsed.port != 0, 'Invalid web address in the installation settings.')
+    tls = values.get('ILOGVIEW_TLS_MODE') or ('external' if parsed.scheme == 'https' else 'none')
+    require(tls in (('external', 'self-signed', 'letsencrypt') if parsed.scheme == 'https' else ('none',)),
+            'Invalid TLS mode in the installation settings.')
+    bind = str(IPv4Address(values.get('ILOGVIEW_BIND', '0.0.0.0')))
+    app_bind = str(IPv4Address(values.get('ILOGVIEW_APP_BIND', bind)))
+    for field, default in [('ILOGVIEW_PORT', '8080'), ('ILOGVIEW_HTTPS_PORT', '443'), ('ILOGVIEW_HTTP_PORT', '80')]:
+        require(re.fullmatch(r'[0-9]{1,5}', values.get(field, default)) and 0 < int(values.get(field, default)) <= 65535,
+                'Invalid port in the installation settings.')
+    if tls in ('self-signed', 'letsencrypt'):
+        require((root / '.docker-tls/Caddyfile').is_file(), 'The saved Caddyfile is missing.')
+        if tls == 'self-signed':
+            require((root / '.docker-tls/root.crt').is_file(), 'The saved Caddy root certificate is missing.')
+    return {'project': project, 'url': url, 'tls': tls, 'bind': bind, 'app_bind': app_bind,
+            'port': int(values.get('ILOGVIEW_PORT', '8080')), 'https_port': int(values.get('ILOGVIEW_HTTPS_PORT', '443'))}
+
+
+def rb_compose(root, project, *arguments, override=None):
+    import os
+
+    environment = {key: value for key, value in os.environ.items()
+                   if not key.startswith(('COMPOSE_', 'ILOGVIEW_'))}
+    command = ['compose', '--project-directory', str(root), '--env-file', str(root / '.docker.env'),
+               '-f', str(root / 'compose.yaml'), '-p', project, '--profile', 'tls', '--profile', 'setup']
+    if override is not None:
+        command.extend(['-f', str(override)])
+    return rb_docker(*command, *arguments, cwd=root, env=environment,
+                     operation='Compose ' + arguments[0] + ' for ' + project)
+
+
+def rb_config(root, settings):
+    config = json.loads(rb_compose(root, settings['project'], 'config', '--format', 'json').stdout)
+    project = settings['project']
+    require(set(config['services']) == {*RB_SERVICES, 'init'} and set(config['volumes']) == set(RB_VOLUMES)
+            and all(config['volumes'][name]['name'] == f'{project}_{name}' for name in RB_VOLUMES),
+            'The installed Docker Compose layout is incompatible with rollback.')
+    return config
+
+
+def rb_controls(root, *, interrupted=False):
+    require(root.is_dir() and not root.is_symlink(), 'The installation path is not a managed directory.')
+    state = read_json(root / STATE)
+    require(set(state) == {'schema', 'version', 'archive_sha256', 'files'} and state['schema'] == 1
+            and SHA.fullmatch(state['archive_sha256']) and set(state['files']) == HOST_NAMES,
+            'The installation has invalid release metadata.')
+    version_key(state['version'])
+    validate_runtime(root)
+    actual = set(path.name for path in root.iterdir())
+    if interrupted and '.docker-install.lock' in actual:
+        lock = root / '.docker-install.lock'
+        rb_private(lock, directory=True)
+        require(not any(lock.iterdir()), 'The previous runtime installer left an unexpected lock.')
+        actual.remove(lock.name)
+    allowed = {name.split('/', 1)[0] for name in HOST_NAMES} | {STATE, *RUNTIME}
+    require(actual <= allowed and all(not (root / name).is_symlink() for name in actual)
+            and (root / 'docker').is_dir() and {path.name for path in (root / 'docker').iterdir()} == {'cleanup.sh', 'image-id'},
+            'The installation directory contains unexpected files or links.')
+    for name in HOST_NAMES:
+        item = root / name
+        require(item.is_file() and not item.is_symlink() and digest(item) == state['files'][name],
+                'A managed installation file was modified: ' + name)
+    image = (root / 'docker/image-id').read_text().strip()
+    require(RB_IMAGE.fullmatch(image), 'The installed release image ID is invalid.')
+    signed = read_json(root / 'release.json')
+    require(signed['product'] == 'ilogview-core' and signed['version'] == state['version']
+            and (root / 'VERSION').read_text().strip() == state['version'], 'The installed release version is inconsistent.')
+    for signed_name, local in [('install.sh', 'runtime.sh'), ('VERSION', 'VERSION'), ('docker/cleanup.sh', 'docker/cleanup.sh')]:
+        require(signed['files'][signed_name] == state['files'][local], 'Installed release controls do not match the release manifest.')
+    compose_header = f'x-runtime: &runtime\n  image: {image}\n  pull_policy: never\n'.encode()
+    compose = (root / 'compose.yaml').read_bytes()
+    require(compose.startswith(compose_header) and
+            hashlib.sha256(BUILD_HEADER.encode() + compose[len(compose_header):]).hexdigest() == signed['files']['compose.yaml'],
+            'Installed Compose controls do not match the release manifest.')
+    return state, image
+
+
+def rb_containers(root, project):
+    ids = rb_docker('ps', '-aq', '--no-trunc', '--filter', 'label=' + RB_LABEL + 'project=' + project).stdout.decode().split()
+    results = rb_docker_json('container', 'inspect', *ids) if ids else []
+    services = set()
+    for container in results:
+        labels = container['Config'].get('Labels') or {}
+        service = labels.get(RB_LABEL + 'service')
+        config = labels.get(RB_LABEL + 'project.config_files', '')
+        expected = str(root / 'compose.yaml')
+        override = str(root.with_name(root.name + '.rollback') / 'restore-compose.yaml')
+        require(labels.get(RB_LABEL + 'project') == project
+                and labels.get(RB_LABEL + 'project.working_dir') == str(root)
+                and config in (expected, expected + ',' + override) and service in {*RB_SERVICES, 'init'},
+                'The Docker project has a container from a different installation.')
+        if labels.get(RB_LABEL + 'oneoff', '').lower() != 'true':
+            require(service in RB_SERVICES and service not in services and labels.get(RB_LABEL + 'container-number') == '1',
+                    'The Docker project has an unexpected service or replica.')
+            services.add(service)
+        for mount in container.get('Mounts', []):
+            if mount['Type'] == 'volume':
+                require(mount['Name'] in {f'{project}_{name}' for name in RB_VOLUMES},
+                        'A Docker service mounts a volume outside this installation.')
+            elif mount['Type'] == 'bind':
+                require(service == 'caddy' and mount['Source'] == str(root / '.docker-tls/Caddyfile') and not mount['RW'],
+                        'A Docker service mounts a host path outside this installation.')
+    return results
+
+
+def rb_service(container):
+    return container['Config']['Labels'][RB_LABEL + 'service']
+
+
+def rb_oneoff(container):
+    return container['Config']['Labels'].get(RB_LABEL + 'oneoff', '').lower() == 'true'
+
+
+def rb_running(container):
+    return container['State']['Running'] or container['State']['Restarting']
+
+
+def rb_volume_inventory(project, containers):
+    allowed = {f'{project}_{name}' for name in RB_VOLUMES}
+    named = set(rb_docker('volume', 'ls', '-q').stdout.decode().split())
+    owned = set(rb_docker('volume', 'ls', '-q', '--filter', 'label=' + RB_LABEL + 'project=' + project).stdout.decode().split())
+    require(owned <= allowed and (named & allowed) == owned, 'Docker volume names or ownership do not match this installation.')
+    found = rb_docker_json('volume', 'inspect', *sorted(owned)) if owned else []
+    inventory = {name: None for name in RB_VOLUMES}
+    ids = {container['Id'] for container in containers}
+    for item in found:
+        name = item['Name'].removeprefix(project + '_')
+        labels = item['Labels'] or {}
+        require(item['Driver'] == 'local' and item['Scope'] == 'local' and not item['Options']
+                and labels.get(RB_LABEL + 'project') == project and labels.get(RB_LABEL + 'volume') == name,
+                'Docker volume uses an unsupported driver, location, or identity: ' + name)
+        users = rb_docker('ps', '-aq', '--no-trunc', '--filter', 'volume=' + item['Name']).stdout.decode().split()
+        require(set(users) <= ids, 'Another Docker container uses the installation volume: ' + name)
+        inventory[name] = {'created': item.get('CreatedAt', ''), 'labels': labels}
+    # Compose reuses this network by name. Check its labels and every attached container.
+    networks = set(rb_docker('network', 'ls', '--format', '{{.Name}}').stdout.decode().split())
+    network = project + '_default'
+    if network in networks:
+        item, = rb_docker_json('network', 'inspect', network)
+        labels = item['Labels'] or {}
+        require(item['Name'] == network and item['Driver'] == 'bridge'
+                and labels.get(RB_LABEL + 'project') == project and labels.get(RB_LABEL + 'network') == 'default'
+                and set(item.get('Containers') or {}) <= ids,
+                'The default Docker network is shared or belongs to a different installation.')
+    return inventory
+
+
+def rb_stop(containers):
+    running = [item for item in containers if rb_running(item)]
+    require(not any(item['State'].get('Paused') for item in running),
+            'Resume the paused iLogView container before continuing.')
+    ingress = {'caddy', 'app'}
+    # Keep configured stop timeouts but wait for writers concurrently after closing ingress.
+    for services in (ingress, (set(RB_SERVICES) | {'init'}) - ingress):
+        ids = [item['Id'] for item in running if rb_service(item) in services]
+        if ids:
+            rb_docker('stop', *ids, operation='stop iLogView Docker services')
+
+
+def rb_images(state, image, config, containers, settings, inventory):
+    app, = rb_docker_json('image', 'inspect', image)
+    require(app['Id'] == image and (app['Config'].get('Labels') or {}).get('org.ilogview.release.archive') == state['archive_sha256'],
+            'The local image does not match the installed verified iLogView release.')
+    require(all(container['Image'] == image for container in containers if rb_service(container) != 'caddy' and not rb_oneoff(container)),
+            'The iLogView containers do not all use the installed release. Resolve the incomplete update before capturing another checkpoint.')
+    caddy = None
+    reference = config['services']['caddy']['image']
+    if settings['tls'] in ('self-signed', 'letsencrypt') or any(inventory[name] for name in RB_VOLUMES[4:]):
+        service = next((container for container in containers if rb_service(container) == 'caddy' and not rb_oneoff(container)), None)
+        local = service['Image'] if service else reference
+        result = rb_docker('image', 'inspect', local, allowed_failure=True)
+        if result.returncode == 0:
+            saved, = json.loads(result.stdout)
+            caddy = saved['Id']
+            require(RB_IMAGE.fullmatch(caddy), 'The local Caddy image ID is invalid.')
+        else:
+            raise ValueError('The local Caddy image is missing.')
+    return {'app': image, 'caddy': caddy, 'caddy_reference': reference}
+
+
+def rb_save_host(root, host):
+    host.mkdir(mode=0o700)
+    files = []
+    for name in sorted(HOST_NAMES | {STATE, *RUNTIME, 'docker'}):
+        path = root / name
+        if path.exists():
+            files.append(path)
+            if name == '.docker-tls':
+                files.extend(sorted(path.rglob('*')))
+    metadata = {}
+    for path in [root, *files]:
+        info = path.lstat()
+        name = path.relative_to(root).as_posix()
+        directory = stat.S_ISDIR(info.st_mode)
+        require(directory or (stat.S_ISREG(info.st_mode) and info.st_nlink == 1),
+                'Unsupported file or link in the installation controls: ' + name)
+        metadata[name] = {'uid': info.st_uid, 'gid': info.st_gid, 'mode': stat.S_IMODE(info.st_mode),
+                          'mtime_ns': info.st_mtime_ns, 'directory': directory}
+        if directory:
+            (host / name).mkdir(mode=0o700, exist_ok=True)
+        else:
+            target = host / name
+            target.parent.mkdir(mode=0o700, exist_ok=True)
+            with path.open('rb') as source, target.open('xb') as output:
+                shutil.copyfileobj(source, output)
+            rb_sync(target)
+    for name, item in sorted(metadata.items(), reverse=True):
+        if item['directory']:
+            rb_sync_directory(host / name)
+    return metadata
+
+
+def rb_restore_host(host, stage, metadata, launcher):
+    import os
+
+    stage.mkdir(mode=0o700)
+    ordered = sorted(metadata, key=lambda name: (name.count('/'), name))
+    for name in ordered:
+        item = metadata[name]
+        if name == '.':
+            continue
+        target = stage / name
+        if item['directory']:
+            target.mkdir(mode=0o700, exist_ok=True)
+        else:
+            source = launcher if name == 'install.sh' else host / name
+            with source.open('rb') as stream, target.open('xb') as output:
+                shutil.copyfileobj(stream, output)
+    state_path = stage / STATE
+    state = read_json(state_path)
+    state['files']['install.sh'] = digest(stage / 'install.sh')
+    state_path.write_text(json.dumps(state, indent=2, sort_keys=True) + '\n')
+    for name in reversed(ordered):
+        item = metadata[name]
+        target = stage / name
+        info = target.stat()
+        if (info.st_uid, info.st_gid) != (item['uid'], item['gid']):
+            os.chown(target, item['uid'], item['gid'])
+        target.chmod(item['mode'])
+        os.utime(target, ns=(info.st_atime_ns, item['mtime_ns']))
+        if item['directory']:
+            rb_sync_directory(target)
+        else:
+            rb_sync(target)
+
+
+def rb_relative(name):
+    path = PurePosixPath(name)
+    require(isinstance(name, str) and not path.is_absolute() and '..' not in path.parts
+            and '\x00' not in name, 'Unsafe path in the rollback archive.')
+    return path
+
+
+def rb_volume_archive(file, name, source_version):
+    import posixpath
+    import tarfile
+
+    entries = {}
+    with tarfile.open(file, 'r:') as archive:
+        for member in archive:
+            path = rb_relative(member.name)
+            require(path not in entries and (member.isdir() or member.isfile() or member.issym() or member.islnk()),
+                    'Unsupported or duplicate entry in the rollback volume archive: ' + name)
+            if member.issym():
+                rb_relative(posixpath.normpath(str(path.parent / member.linkname)))
+            elif member.islnk():
+                rb_relative(member.linkname)
+            entries[path] = member
+        require(PurePosixPath('.') in entries and entries[PurePosixPath('.')].isdir(), 'Rollback volume archive has no root: ' + name)
+        for path, member in entries.items():
+            require(all(parent in entries and entries[parent].isdir() for parent in path.parents),
+                    'Rollback volume archive uses an unsupported link or path: ' + name)
+            if member.islnk():
+                target = entries.get(rb_relative(member.linkname))
+                require(target is not None and target.isfile(), 'Rollback volume archive has an invalid hard link: ' + name)
+        expected = {'database': {'database.sqlite'}, 'config': {'app.key', 'core.version'}}.get(name, set())
+        for file in expected:
+            member = entries.get(PurePosixPath(file))
+            require(member is not None and member.isfile() and member.size > 0, 'Required persistent file is missing: ' + file)
+            with archive.extractfile(member) as content:
+                if file == 'database.sqlite':
+                    require(content.read(16) == b'SQLite format 3\x00', 'The saved database is not SQLite.')
+                elif file == 'core.version':
+                    require(content.read(64).decode().strip() == source_version, 'The saved database was initialized by a different version.')
+                else:
+                    require(re.fullmatch(rb'base64:[A-Za-z0-9+/]{43}=\s*', content.read(128)),
+                            'The persistent application key is missing or invalid.')
+
+
+def rb_image_archive(file, images, archive_hash):
+    import tarfile
+
+    expected = {value for value in (images['app'], images['caddy']) if value is not None}
+    with tarfile.open(file, 'r:') as archive:
+        members = {}
+        for item in archive.getmembers():
+            name = rb_relative(item.name).as_posix()
+            require(name not in members, 'Duplicate path in the saved Docker image archive.')
+            members[name] = item
+
+        def read(name, checksum=None, size=None):
+            member = members.get(name)
+            require(member is not None and member.isfile() and member.size <= 8 * 1024**2
+                    and (size is None or member.size == size), 'The saved Docker image metadata is missing or invalid.')
+            content = archive.extractfile(member).read()
+            identity = 'sha256:' + hashlib.sha256(content).hexdigest()
+            require(checksum is None or checksum == identity, 'A saved Docker image metadata blob has an invalid digest.')
+            return identity, json.loads(content, object_pairs_hook=unique)
+
+        def descriptor(item):
+            checksum = item['digest']
+            size = item['size']
+            require(RB_IMAGE.fullmatch(checksum) and type(size) is int and size > 0,
+                    'The saved Docker image contains an invalid OCI descriptor.')
+            return 'blobs/sha256/' + checksum[7:], checksum, size
+
+        checked_layers = set()
+
+        def configurations(item, ancestry):
+            name, checksum, size = descriptor(item)
+            require(checksum not in ancestry and len(ancestry) < 8, 'The saved Docker image index contains a cycle.')
+            platform = item.get('platform', {})
+            system = platform.get('os'), platform.get('architecture')
+            attestations = item.get('annotations', {}).get('vnd.docker.reference.type') == 'attestation-manifest'
+            auxiliary = attestations or system == ('unknown', 'unknown')
+            if name not in members and (auxiliary or (all(system) and system not in selected_platforms)):
+                # The local image store can have only the native variant of an otherwise complete OCI index.
+                return {}
+            _, value = read(name, checksum, size)
+            require(value['schemaVersion'] == 2, 'The saved Docker image uses an unsupported manifest format.')
+            if 'manifests' in value:
+                configs = {}
+                for child in value['manifests']:
+                    configs.update(configurations(child, ancestry | {checksum}))
+                return configs
+            config_name, config_id, config_size = descriptor(value['config'])
+            _, config = read(config_name, config_id, config_size)
+            for layer in value['layers']:
+                layer_name, layer_id, layer_size = descriptor(layer)
+                member = members.get(layer_name)
+                require(member is not None and member.isfile() and member.size == layer_size,
+                        'A layer is missing or invalid in the saved Docker image.')
+                if layer_id not in checked_layers:
+                    with archive.extractfile(member) as content:
+                        checksum = hashlib.sha256()
+                        for block in iter(lambda: content.read(1024**2), b''):
+                            checksum.update(block)
+                    require('sha256:' + checksum.hexdigest() == layer_id, 'A saved Docker image layer has an invalid digest.')
+                    checked_layers.add(layer_id)
+            return {} if auxiliary else {config_id: config}
+
+        _, manifest = read('manifest.json')
+        require(isinstance(manifest, list) and manifest, 'The saved Docker image archive has an invalid manifest.')
+        compatible = {}
+        for image in manifest:
+            require(not image.get('RepoTags'), 'The saved Docker image archive would replace local tags.')
+            name = rb_relative(image['Config']).as_posix()
+            identity, config = read(name)
+            compatible[identity] = config
+        selected_platforms = {(config.get('os'), config.get('architecture')) for config in compatible.values()}
+        app = [compatible[images['app']]] if set(compatible) == expected else []
+        if 'index.json' in members:
+            _, index = read('index.json')
+            top = index['manifests']
+            indexed = {entry['digest'] for entry in top}
+            require(index['schemaVersion'] == 2 and len(top) == len(indexed) == len(expected)
+                    and (indexed == expected or set(compatible) == expected),
+                    'The saved Docker image IDs do not match the rollback checkpoint.')
+            checked = set()
+            for entry in top:
+                annotations = entry.get('annotations', {})
+                require(all(annotations.get(key) in (None, '', entry['digest'])
+                            for key in ('org.opencontainers.image.ref.name', 'io.containerd.image.name')),
+                        'The saved Docker image index would replace local tags.')
+                configs = configurations(entry, set())
+                require(configs, 'The saved Docker image index has no runnable images.')
+                checked.update(configs)
+                if entry['digest'] == images['app']:
+                    app.extend(configs.values())
+            require(set(compatible) <= checked, 'The saved Docker image archive contains an unrelated image configuration.')
+        require(app and all(((config.get('config') or {}).get('Labels') or {}).get('org.ilogview.release.archive') == archive_hash
+                            for config in app), 'The saved Docker image does not match the verified release.')
+
+
+def rb_volume_run(project, name, image, statements, *, output=None, source=None, readonly=False):
+    mount = f'type=volume,source={project}_{name},target=/checkpoint-volume,volume-nocopy'
+    if readonly:
+        mount += ',readonly'
+    operation = ('read' if readonly else 'restore') + ' volume ' + name
+    rb_docker('run', '--rm', '-i', '--pull', 'never', '--network', 'none', '--read-only',
+              '--security-opt', 'no-new-privileges', '--cap-drop', 'ALL', '--cap-add', 'DAC_OVERRIDE',
+              '--cap-add', 'CHOWN', '--cap-add', 'FOWNER', '--cap-add', 'FSETID', '--user', '0:0',
+              '--mount', mount, '--entrypoint', '/bin/sh', image, '-ec', statements, stdin=source, stdout=output,
+              operation=operation)
+
+
+def rb_save_volume(path, name, project, image):
+    with path.open('xb') as output:
+        rb_volume_run(project, name, image,
+                      'exec tar --numeric-owner --acls --xattrs -cpf - -C /checkpoint-volume .',
+                      output=output, readonly=True)
+    rb_sync(path)
+
+
+def rb_active(root, *, full=False):
+    slot = rb_slot(root)
+    if slot is None or not rb_exists(slot / 'current.json'):
+        return slot, None, None
+    pointer = rb_json(slot / 'current.json')
+    generation = pointer['generation']
+    require(set(pointer) == {'generation', 'manifest'} and RB_GENERATION.fullmatch(generation)
+            and SHA.fullmatch(pointer['manifest']), 'The rollback pointer is invalid.')
+    saved = slot / generation
+    rb_private(saved, directory=True)
+    manifest_file = saved / 'manifest.json'
+    manifest = rb_json(manifest_file)
+    require(digest(manifest_file) == pointer['manifest'] and manifest['schema'] == 1
+            and manifest['root'] == str(root) and manifest['generation'] == generation
+            and RB_PROJECT.fullmatch(manifest['project']) and version_key(manifest['source']) < version_key(manifest['target'])
+            and re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z', manifest['created']),
+            'The rollback checkpoint metadata is corrupt or belongs to a different directory.')
+    if not full:
+        return slot, saved, manifest
+    host = saved / 'host'
+    rb_private(host, directory=True)
+    require(set(manifest['volumes']) == set(RB_VOLUMES) and all(manifest['volumes'][name] is not None for name in RB_VOLUMES[:4]),
+            'The rollback checkpoint does not contain all application volumes.')
+    require(set(manifest['running']) <= set(manifest['services']) <= set(RB_SERVICES)
+            and len(set(manifest['services'])) == len(manifest['services'])
+            and len(set(manifest['running'])) == len(manifest['running']), 'The saved service list is invalid.')
+    require({'.', *[path.relative_to(host).as_posix() for path in host.rglob('*')]} == set(manifest['host']),
+            'The saved installation controls are incomplete.')
+    for name, item in manifest['host'].items():
+        rb_private(host / rb_relative(name), directory=item['directory'])
+        require(type(item['directory']) is bool and type(item['mode']) is int and 0 <= item['mode'] <= 0o7777
+                and all(type(item[key]) is int and item[key] >= 0 for key in ('uid', 'gid', 'mtime_ns')),
+                'The saved filesystem metadata is invalid.')
+    archive_names = {name + '.tar' for name in RB_VOLUMES if manifest['volumes'][name] is not None} | {'images.tar'}
+    expected = {f'host/{name}' for name, item in manifest['host'].items() if not item['directory']} | archive_names
+    require(set(manifest['files']) == expected and {path.name for path in saved.iterdir()} == archive_names | {'host', 'manifest.json'},
+            'The rollback checkpoint contains unexpected files or archives.')
+    for name, checksum in manifest['files'].items():
+        path = saved / name
+        rb_private(path)
+        require(SHA.fullmatch(checksum) and digest(path) == checksum, 'Rollback file checksum mismatch: ' + name)
+    state, image = rb_controls(host)
+    settings = rb_settings(host)
+    require(state['version'] == manifest['source'] and image == manifest['images']['app']
+            and settings['project'] == manifest['project'] and state['archive_sha256'] == manifest['archive_sha256'],
+            'Saved release controls and rollback metadata do not match.')
+    config = rb_config(host, settings)
+    require(config['services']['caddy']['image'] == manifest['images']['caddy_reference']
+            and all(config['services'][service]['image'] == image for service in (*RB_SERVICES[:-1], 'init')),
+            'Saved Docker Compose image references do not match the rollback checkpoint.')
+    require(settings['tls'] not in ('self-signed', 'letsencrypt') or manifest['images']['caddy'] is not None,
+            'The HTTPS checkpoint lacks the Caddy image.')
+    for name in RB_VOLUMES:
+        if manifest['volumes'][name] is not None:
+            rb_volume_archive(saved / (name + '.tar'), name, manifest['source'])
+    rb_image_archive(saved / 'images.tar', manifest['images'], state['archive_sha256'])
+    return slot, saved, manifest
+
+
+def rb_clean_generations(slot, active):
+    for path in slot.iterdir():
+        if path.name != active and RB_GENERATION.fullmatch(path.name):
+            rb_private(path, directory=True)
+            shutil.rmtree(path)
+    rb_sync_directory(slot)
+
+
+def rb_resume_capture(root, project, ids, settings):
+    import time
+
+    expected = set(ids)
+    containers = rb_containers(root, project)
+    running = {item['Id'] for item in containers if rb_running(item)}
+    resume = expected - running
+    if not resume:
+        require(running == expected, 'The running services changed during the failed capture.')
+        return containers
+    rb_docker('start', *sorted(resume), operation='restart services after the failed capture')
+    for attempt in range(60):
+        containers = rb_containers(root, project)
+        running = [item for item in containers if item['State']['Running'] and not item['State']['Restarting']]
+        if {item['Id'] for item in running} == expected and all(
+                item['State'].get('Health', {}).get('Status', 'healthy') == 'healthy' for item in running):
+            services = {rb_service(item) for item in running}
+            if 'app' in services:
+                managed_tls = 'caddy' in services and settings['tls'] in ('self-signed', 'letsencrypt')
+                rb_wait_endpoint(settings, root, check_tls=managed_tls)
+            return containers
+        if attempt < 59:
+            time.sleep(2)
+    raise ValueError('The services restarted after the failed capture but did not become ready.')
+
+
+def rb_capture(root, source, target, launcher):
+    from datetime import datetime, timezone
+    import tarfile
+    import uuid
+
+    require(version_key(source) < version_key(target), 'Create a rollback checkpoint only before a version increase.')
+    slot, _, previous = rb_active(root)
+    if slot is None:
+        slot = rb_slot(root, create=True)
+    pointer = slot / 'current.json'
+    initial_pointer = rb_json(pointer) if rb_exists(pointer) else {}
+    require(launcher.is_file() and not launcher.is_symlink() and launcher.stat().st_size <= 1024**2,
+            'A recovery launcher is unavailable.')
+    state, image = rb_controls(root)
+    require(state['version'] == source, 'The installed release changed before capture.')
+    settings = rb_settings(root)
+    project = settings['project']
+    daemon = rb_daemon()
+    require(previous is None or (previous['project'] == project and previous['daemon'] == daemon),
+            'The existing rollback checkpoint belongs to a different Docker project or daemon.')
+    config = rb_config(root, settings)
+    containers = rb_containers(root, project)
+    require(not any(rb_oneoff(item) and rb_running(item) for item in containers),
+            'An iLogView setup or maintenance container is running. Wait for it before upgrading.')
+    inventory = rb_volume_inventory(project, containers)
+    require(all(inventory[name] is not None for name in RB_VOLUMES[:4]), 'An application volume is missing. The update was stopped before changing any data.')
+    images = rb_images(state, image, config, containers, settings, inventory)
+    capture = slot / 'capture.json'
+    if rb_exists(capture) and previous and rb_json(capture).get('generation') == previous['generation']:
+        capture.unlink()
+        rb_sync_directory(slot)
+    if rb_exists(capture):
+        journal = rb_json(capture)
+        require(journal['source'] == source and journal['target'] == target and journal['daemon'] == daemon
+                and journal['project'] == project and set(journal['running']) <= {item['Id'] for item in containers},
+                'An unfinished checkpoint capture belongs to a different upgrade. Retry that upgrade first.')
+        running_ids = journal['running']
+    else:
+        running_ids = [item['Id'] for item in containers if rb_running(item)]
+    generation = 'copy-' + uuid.uuid4().hex
+    saved = slot / generation
+    published = False
+    rb_write_json(capture, {'source': source, 'target': target, 'daemon': daemon, 'project': project,
+                            'running': running_ids, 'generation': generation})
+    try:
+        rb_write(slot / 'install.sh', launcher.read_bytes())
+        saved.mkdir(mode=0o700)
+        with (saved / 'images.tar').open('xb') as output:
+            rb_docker('image', 'save', *sorted({value for value in (image, images['caddy']) if value}), stdout=output)
+        rb_sync(saved / 'images.tar')
+        rb_image_archive(saved / 'images.tar', images, state['archive_sha256'])
+        rb_stop(containers)
+        stopped = rb_containers(root, project)
+        require(not any(rb_running(item) for item in stopped) and rb_volume_inventory(project, stopped) == inventory,
+                'A writer or volume changed during rollback capture.')
+        host = rb_save_host(root, saved / 'host')
+        for name in RB_VOLUMES:
+            if inventory[name] is not None:
+                file = saved / (name + '.tar')
+                rb_save_volume(file, name, project, image)
+                rb_volume_archive(file, name, source)
+        after = rb_containers(root, project)
+        require(not any(rb_running(item) for item in after) and rb_volume_inventory(project, after) == inventory
+                and rb_controls(root) == (state, image), 'The installation changed during rollback capture.')
+        files = {path.relative_to(saved).as_posix(): digest(path) for path in saved.rglob('*') if path.is_file()}
+        manifest = {'schema': 1, 'root': str(root), 'project': project, 'daemon': daemon, 'generation': generation,
+                    'source': source, 'target': target, 'created': datetime.now(timezone.utc).isoformat(timespec='microseconds').replace('+00:00', 'Z'),
+                    'archive_sha256': state['archive_sha256'], 'host': host, 'images': images, 'volumes': inventory, 'files': files,
+                    'services': sorted(rb_service(item) for item in containers if not rb_oneoff(item)),
+                    'running': sorted(rb_service(item) for item in containers if item['Id'] in running_ids)}
+        rb_write_json(saved / 'manifest.json', manifest)
+        rb_sync_directory(saved)
+        rb_write_json(slot / 'current.json', {'generation': generation, 'manifest': digest(saved / 'manifest.json')})
+        published = True
+        capture.unlink(missing_ok=True)
+        rb_clean_generations(slot, generation)
+    except BaseException as error:
+        if not published:
+            current = rb_json(pointer) if rb_exists(pointer) else {}
+            if current.get('generation') != generation:
+                try:
+                    rb_clean_generations(slot, previous['generation'] if previous else None)
+                finally:
+                    resumed = rb_resume_capture(root, project, running_ids, settings)
+                if isinstance(error, (ValueError, OSError, tarfile.TarError)):
+                    require(rb_controls(root) == (state, image) and rb_volume_inventory(project, resumed) == inventory
+                            and (rb_json(pointer) if rb_exists(pointer) else {}) == initial_pointer,
+                            'Installation or rollback state changed during the failed capture.')
+                    capture.unlink(missing_ok=True)
+                    rb_sync_directory(slot)
+                    message = 'A saved rollback archive is invalid or incomplete.' if isinstance(error, tarfile.TarError) else str(error)
+                    raise RollbackCaptureCancelled(message) from error
+        raise
+
+
+def rb_restore_ownership(root, manifest):
+    require(rb_daemon() == manifest['daemon'], 'The checkpoint belongs to a different Docker daemon.')
+    if rb_exists(root):
+        current, image = rb_controls(root, interrupted=True)
+        require(current['version'] in (manifest['source'], manifest['target'])
+                and rb_settings(root)['project'] == manifest['project'],
+                'The checkpoint is for a different version or Docker project.')
+        possible_images = {manifest['images']['app'], image}
+    else:
+        possible_images = None
+    containers = rb_containers(root, manifest['project'])
+    require(not any(item['State'].get('Paused') for item in containers),
+            'Resume the paused iLogView container before attempting rollback.')
+    if possible_images is not None:
+        require(all(item['Image'] in possible_images for item in containers if rb_service(item) != 'caddy'),
+                'The Docker project has an application image outside the checkpoint and installed release.')
+    inventory = rb_volume_inventory(manifest['project'], containers)
+    same_volumes = 0
+    for name, old in manifest['volumes'].items():
+        current = inventory[name]
+        if old is not None and current is not None:
+            require(current == old or current['labels'].get(RB_RESTORE_LABEL) == manifest['generation'],
+                    'A Docker volume has been replaced since the rollback checkpoint: ' + name)
+            if name in RB_VOLUMES[:4]:
+                same_volumes += 1
+    require(same_volumes > 0 or bool(containers) or not any(inventory.values()),
+            'No current Docker resources can identify the installation that owns these volumes.')
+    return containers, inventory
+
+
+def rb_restore_volume(saved, name, project, previous, current, generation, image):
+    volume = f'{project}_{name}'
+    if previous is None:
+        if current is not None:
+            rb_docker('volume', 'rm', volume)
+        return
+    if current is None:
+        labels = previous['labels'] | {RB_RESTORE_LABEL: generation}
+        command = ['volume', 'create', '--driver', 'local']
+        for label, value in sorted(labels.items()):
+            command.extend(['--label', f'{label}={value}'])
+        rb_docker(*command, volume)
+    with (saved / (name + '.tar')).open('rb') as archive:
+        rb_volume_run(project, name, image, 'cd /checkpoint-volume; '
+                      'find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +; '
+                      'exec tar --numeric-owner --same-owner --same-permissions --delay-directory-restore '
+                      '--acls --xattrs -xpf -', source=archive)
+    with (saved / (name + '.tar')).open('rb') as archive:
+        rb_volume_run(project, name, image, 'exec tar --numeric-owner --acls --xattrs -df - -C /checkpoint-volume',
+                      source=archive, readonly=True)
+
+
+def rb_load_images(saved, manifest):
+    expected = manifest['images']
+    ids = sorted({value for value in (expected['app'], expected['caddy']) if value is not None})
+    images = rb_docker('image', 'inspect', *ids, allowed_failure=True)
+    if images.returncode != 0:
+        rb_docker('image', 'load', '--input', str(saved / 'images.tar'))
+    inspected = {item['Id']: item for item in rb_docker_json('image', 'inspect', *ids)}
+    require(set(inspected) == set(ids)
+            and (inspected[expected['app']]['Config'].get('Labels') or {}).get('org.ilogview.release.archive') == manifest['archive_sha256'],
+            'Docker did not load the saved iLogView image.')
+
+
+def rb_wait_endpoint(settings, root, *, check_tls=True):
+    import time
+    from urllib.parse import urlsplit
+
+    def check(url, arguments, error):
+        for attempt in range(30):
+            reply = rb_command(['curl', '--fail', '--silent', '--show-error', '--max-time', '8', '--noproxy', '*',
+                                '--output', '/dev/null', *arguments, '--', url], allowed_failure=True)
+            if reply.returncode == 0:
+                return
+            if attempt < 29:
+                time.sleep(2)
+        raise ValueError(error)
+
+    app_bind = '127.0.0.1' if settings['app_bind'] == '0.0.0.0' else settings['app_bind']
+    check(f'http://{app_bind}:{settings["port"]}/up', [], 'The restored iLogView application did not pass the HTTP /up check.')
+    tls = settings['tls']
+    if check_tls and tls in ('self-signed', 'letsencrypt'):
+        bind = '127.0.0.1' if settings['bind'] == '0.0.0.0' else settings['bind']
+        host = urlsplit(settings['url']).hostname
+        port = settings['https_port']
+        arguments = ['--connect-to', f'{host}:{port}:{bind}:{port}']
+        if tls == 'self-signed':
+            arguments.extend(['--cacert', str(root / '.docker-tls/root.crt')])
+        check(settings['url'] + '/up', arguments, 'The restored iLogView application did not pass the TLS /up check.')
+
+
+def rb_mount_boundary(*paths):
+    import os
+
+    if not Path('/proc/self/mountinfo').is_file():
+        require(not any(os.path.ismount(path) for path in paths), 'A managed rollback directory is a mount point.')
+        return
+    with Path('/proc/self/mountinfo').open() as stream:
+        for line in stream:
+            encoded = line.split(' ', 5)[4]
+            mount = PurePosixPath(re.sub(r'\\([0-7]{3})', lambda match: chr(int(match[1], 8)), encoded))
+            require(not any(mount == path or path in mount.parents for path in paths),
+                    'A managed rollback directory contains or is a mount point.')
+
+
+def rb_retirement_contents(root, slot, manifest):
+    records = {'location.json', 'current.json', 'install.sh', 'capture.json', 'restore-compose.yaml'}
+    for path in slot.iterdir():
+        if path.name in records or re.fullmatch(r'\.write-[a-z0-9_]{8}', path.name):
+            rb_private(path)
+        elif RB_GENERATION.fullmatch(path.name):
+            rb_private(path, directory=True)
+            record = rb_json(path / 'manifest.json')
+            required = {'manifest.json'} | set(record['files']) | {
+                (PurePosixPath('host') / name).as_posix() for name, metadata in record['host'].items() if metadata['directory']}
+            actual = {item.relative_to(path).as_posix() for item in path.rglob('*')}
+            require(record['root'] == str(root) and record['generation'] == path.name and actual == required,
+                    'The rollback directory contains files outside its recorded checkpoint.')
+            for name in actual:
+                rb_private(path / name, directory=name not in record['files'] and name != 'manifest.json')
+        elif re.fullmatch(r'restore-host-[a-f0-9]{32}', path.name):
+            paths = tuple(path.rglob('*'))
+            require(path.is_dir() and not path.is_symlink() and all(
+                not item.is_symlink() and item.relative_to(path).as_posix() in manifest['host'] for item in paths),
+                'The interrupted restore directory contains unexpected files.')
+        elif re.fullmatch(r'replaced-host-[a-f0-9]{32}', path.name):
+            rb_controls(path, interrupted=True)
+        else:
+            raise ValueError('The rollback directory contains an unexpected file or directory: ' + path.name)
+
+
+def rb_retire(root, slot, manifest):
+    import uuid
+
+    rb_private(slot, directory=True)
+    rb_mount_boundary(slot)
+    rb_retirement_contents(root, slot, manifest)
+    retired = root.with_name(root.name + '.rollback.retired-' + uuid.uuid4().hex)
+    slot.rename(retired)
+    rb_sync_directory(root.parent)
+    try:
+        shutil.rmtree(retired)
+    except OSError:
+        print('The checkpoint is no longer active. Its private files remain in ' + str(retired), file=sys.stderr)
+
+
+def rb_restore(root, launcher):
+    import uuid
+
+    slot, saved, manifest = rb_active(root, full=True)
+    require(manifest is not None, 'No rollback checkpoint is available for this installation.')
+    rb_mount_boundary(root, slot)
+    device = root.parent.stat().st_dev
+    require(slot.stat().st_dev == device and (not rb_exists(root) or root.stat().st_dev == device),
+            'Restore requires the installation, checkpoint and parent directory on the same filesystem.')
+    rb_retirement_contents(root, slot, manifest)
+    recovery = slot / 'install.sh'
+    rb_private(recovery)
+    require(launcher.is_file() and not launcher.is_symlink() and launcher.stat().st_size <= 1024**2,
+            'A recovery launcher is unavailable.')
+    containers, inventory = rb_restore_ownership(root, manifest)
+    settings = rb_settings(saved / 'host')
+    project = settings['project']
+    image = manifest['images']['app']
+    stage = slot / ('restore-host-' + uuid.uuid4().hex)
+    backup = slot / ('replaced-host-' + uuid.uuid4().hex)
+    rb_restore_host(saved / 'host', stage, manifest['host'], launcher)
+    rb_controls(stage)
+    rb_load_images(saved, manifest)
+    override = None
+    caddy = manifest['images']['caddy']
+    if caddy is not None:
+        override = slot / 'restore-compose.yaml'
+        rb_write_json(override, {'services': {'caddy': {'image': caddy, 'pull_policy': 'never'}}})
+    rb_stop(containers)
+    stopped = rb_containers(root, project)
+    require({item['Id'] for item in stopped} == {item['Id'] for item in containers}
+            and not any(rb_running(item) for item in stopped) and rb_volume_inventory(project, stopped) == inventory,
+            'A writer or volume changed before rollback could restore data.')
+    if stopped:
+        rb_docker('container', 'rm', *[item['Id'] for item in stopped])
+    if rb_exists(root):
+        rb_controls(root, interrupted=True)
+        root.rename(backup)
+        rb_sync_directory(root.parent)
+        rb_sync_directory(slot)
+    stage.rename(root)
+    rb_sync_directory(root.parent)
+    rb_sync_directory(slot)
+    rb_controls(root)
+    for name in RB_VOLUMES:
+        require(not rb_containers(root, project), 'A container started while rollback was restoring data.')
+        latest = rb_volume_inventory(project, [])
+        require(latest[name] == inventory[name], 'A volume changed during rollback: ' + name)
+        rb_restore_volume(saved, name, project, manifest['volumes'][name], latest[name], manifest['generation'], image)
+    previously_running = set(manifest['running'])
+    for_health = {'app'}
+    if settings['tls'] in ('self-signed', 'letsencrypt'):
+        for_health.add('caddy')
+    services = previously_running | for_health
+    if manifest['services']:
+        rb_compose(root, project, 'up', '--no-start', '--no-build', '--pull', 'never', '--no-deps',
+                   *sorted(set(manifest['services']) | services), override=override)
+    rb_compose(root, project, 'up', '-d', '--no-build', '--pull', 'never', '--no-deps', '--wait', '--wait-timeout', '180',
+               *sorted(services), override=override)
+    rb_wait_endpoint(settings, root)
+    restored = rb_containers(root, project)
+    rb_stop([item for item in restored if rb_service(item) not in previously_running])
+    restored = rb_containers(root, project)
+    require({rb_service(item) for item in restored if rb_running(item)} == previously_running
+            and all(item['Image'] == (caddy if rb_service(item) == 'caddy' else image)
+                    for item in restored if rb_running(item)),
+            'The restored Docker services do not match the checkpoint.')
+    rb_retire(root, slot, manifest)
+    print('Restored and verified iLogView ' + manifest['source'] + '.')
+
+
+def rollback_command(command, arguments):
+    import os
+    import signal
+    import tarfile
+
+    def interrupt(number, frame):
+        raise RuntimeError('Rollback operation interrupted. Retry using the saved recovery launcher if needed.')
+
+    signal.signal(signal.SIGTERM, interrupt)
+    signal.signal(signal.SIGHUP, interrupt)
+    os.umask(0o077)
+    root = Path(arguments[0])
+    try:
+        if command == 'rb-capture':
+            rb_capture(root, arguments[1], arguments[2], Path(arguments[3]))
+        elif command == 'rb-restore':
+            rb_restore(root, Path(arguments[1]))
+        else:
+            slot, _, manifest = rb_active(root)
+            if manifest is None:
+                return
+            if command == 'rb-drop':
+                require(rb_daemon() == manifest['daemon'], 'The checkpoint belongs to a different Docker daemon.')
+                rb_retire(root, slot, manifest)
+            elif command == 'rb-info':
+                print(manifest['source'], manifest['target'], manifest['created'])
+            elif command == 'rb-details':
+                print(f'Checkpoint for iLogView {manifest["source"]} before updating to {manifest["target"]}, saved {manifest["created"]} (UTC).')
+            else:
+                raise ValueError('Unknown rollback command.')
+    except RollbackCaptureCancelled as error:
+        print('Error: ' + str(error), file=sys.stderr)
+        sys.exit(3)
+    except tarfile.TarError as error:
+        raise ValueError('A saved rollback archive is invalid or incomplete.') from error
+    except KeyboardInterrupt as error:
+        raise RuntimeError('Rollback operation interrupted. Retry using the saved recovery launcher if needed.') from error
 
 
 def show_port(root):
@@ -458,12 +1594,52 @@ def show_port(root):
 
 def main():
     command, *arguments = sys.argv[1:]
-    if command == 'fetch':
+    if command.startswith('rb-'):
+        rollback_command(command, arguments)
+    elif command == 'fetch':
         fetch(*arguments)
+    elif command == 'discover':
+        requested, metadata = arguments
+        version, release = select_release(requested, Path(metadata))
+        filename = f'ilogview-{version}.zip'
+        release_asset(release, version, filename, MAX_ARCHIVE)
+        release_asset(release, version, filename + '.sig', 128)
+        print(version)
+    elif command == 'compare':
+        left, right = map(version_key, arguments)
+        print('older' if left < right else 'newer' if left > right else 'same')
     elif command == 'installed':
         state = current_installation(Path(arguments[0]), Path(arguments[1]))
         if state:
             print(state['version'])
+    elif command == 'installed-metadata':
+        root = Path(arguments[0])
+        require(root.is_dir() and not root.is_symlink(), 'Invalid installation directory.')
+        state = read_json(root / STATE)
+        version_key(state['version'])
+        print(state['version'])
+    elif command == 'image':
+        image = (Path(arguments[0]) / 'docker/image-id').read_text().strip()
+        require(image.startswith('sha256:') and SHA.fullmatch(image[7:]), 'Invalid Docker image ID.')
+        print(image)
+    elif command == 'lock':
+        operation_lock(Path(arguments[0]), int(arguments[1]))
+    elif command == 'journal-read':
+        record = journal_load(Path(arguments[0]))
+        if record:
+            print(*(record[key] for key in ('phase', 'source', 'target', 'backup', 'archive')))
+            print(record['previous_snapshot'])
+    elif command == 'journal-write':
+        journal_write(Path(arguments[0]), *arguments[1:])
+    elif command == 'journal-clear':
+        journal_clear(Path(arguments[0]))
+    elif command == 'recover':
+        root, script = map(Path, arguments)
+        record = journal_load(root)
+        if record:
+            if record['phase'] == 'runtime':
+                recover_runtime_lock(root)
+            recover_activation(root, script, record)
     elif command == 'archive-hash':
         print(read_json(Path(arguments[0]))['archive_sha256'])
     elif command == 'port':
@@ -473,7 +1649,7 @@ def main():
         if command == 'check':
             print(check_release(root, controls, update, Path(arguments[3])))
         elif command == 'activate':
-            activate(root, controls, update, arguments[3], Path(arguments[4]))
+            activate(root, controls, update, arguments[3], Path(arguments[4]), len(arguments) == 6)
 
 
 if __name__ == '__main__':
@@ -495,6 +1671,7 @@ DOCKERFILE
 destination=
 requested=
 update=false
+rollback=false
 check=false
 has_url=false
 project=ilogview
@@ -516,6 +1693,10 @@ while (($#)); do
     case "$1" in
         --help|-h) usage; exit 0 ;;
         --check) [[ "$check" == true ]] || fail 'Use --check as the only argument.'; shift ;;
+        --rollback)
+            [[ "$rollback" == false ]] || fail 'Specify --rollback only once.'
+            rollback=true
+            shift ;;
         --update)
             [[ "$update" == false ]] || fail 'Specify --update only once.'
             update=true
@@ -536,6 +1717,10 @@ while (($#)); do
         *) fail "Unknown argument: $1. See --help." ;;
     esac
 done
+if [[ "$rollback" == true ]]; then
+    [[ "$update" == false && -z "$requested" && "$has_url" == false && "$explicit_port" == false
+        && ${#runtime_args[@]} == 0 ]] || fail 'Use --rollback with only an optional --directory.'
+fi
 
 check_host
 [[ "$check" == false ]] || exit 0
@@ -543,8 +1728,11 @@ check_host
 script_path=$(python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve())' "${BASH_SOURCE[0]}")
 [[ -f "$script_path" ]] || fail 'Save install.sh to a file, then run it with Bash.'
 if [[ -z "$destination" ]]; then
-    if [[ -f "${script_path%/*}/.ilogview-public" ]]; then
-        destination=${script_path%/*}
+    script_directory=${script_path%/*}
+    if [[ "$rollback" == true && "$script_directory" == *.rollback ]]; then
+        destination=${script_directory%.rollback}
+    elif [[ -f "$script_directory/.ilogview-public" || -e "$script_directory.install-update" ]]; then
+        destination=$script_directory
     else
         destination="$HOME/ilogview"
     fi
@@ -564,76 +1752,371 @@ RESOLVE
 [[ "$port" =~ ^[0-9]{1,5}$ ]] && ((10#$port >= 1 && 10#$port <= 65535)) || fail 'Enter a port between 1 and 65535.'
 port=$((10#$port))
 
-if [[ "$update" == true && ! -f "$destination/.ilogview-public" ]]; then
-    fail 'No iLogView installation was found in the selected directory. For a fresh install, omit --update.'
-fi
-if [[ ! -f "$destination/.docker.env" && ( ! -t 0 || ! -t 1 ) ]]; then
-    fail 'Run the first install in a terminal to set the admin password.'
-fi
 destination_parent=$(dirname -- "$destination")
-mkdir -p -- "$destination_parent"
-lock="$destination.install.lock"
-mkdir -- "$lock" 2>/dev/null || fail "Another installer may be running. If it was interrupted, check the remaining lock: $lock"
-work= volume=
+work= volume= legacy_guard=
 finish() {
     local result=$?
     trap - EXIT
     [[ -z "$volume" ]] || docker volume rm "$volume" >/dev/null || true
     [[ -z "$work" ]] || rm -rf -- "$work"
-    rmdir -- "$lock" 2>/dev/null || true
+    [[ -z "$legacy_guard" ]] || rm -f -- "$legacy_guard"
     exit "$result"
 }
 trap finish EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-work=$(CDPATH= cd -P -- "${TMPDIR:-/tmp}" && mktemp -d "${PWD%/}/ilogview-install.XXXXXXXX")
+tmp_parent=$(CDPATH= cd -P -- "${TMPDIR:-/tmp}" && pwd -P)
+if [[ "$tmp_parent/" == "$destination/"* ]]; then tmp_parent=/tmp; fi
+work=$(mktemp -d "${tmp_parent%/}/ilogview-install.XXXXXXXX")
 mkdir -- "$work/builder"
 write_helper
+bootstrap=(python3 "$work/builder/bootstrap.py")
 
-if [[ -e "$destination" ]]; then
-    if [[ "$update" == false && -z "$requested" ]]; then
-        requested=$(python3 "$work/builder/bootstrap.py" installed "$destination" "$script_path")
+polish_messages=false
+case "${LC_ALL:-${LC_MESSAGES:-${LANG:-C}}}" in
+    pl|pl[_@.-]*) polish_messages=true ;;
+esac
+
+installer_message() {
+    local format=$1
+    if [[ "$polish_messages" == true ]]; then format=$2; fi
+    shift 2
+    printf "$format" "$@"
+}
+
+interactive() { [[ -t 0 && -t 1 ]]; }
+
+confirm() {
+    local question=$1 default=$2 options answer
+    if [[ "$default" == yes ]]; then
+        options=$(installer_message '[Y/n]' '[T/n]')
     else
-        python3 "$work/builder/bootstrap.py" installed "$destination" "$script_path" >/dev/null
+        options=$(installer_message '[y/N]' '[t/N]')
+    fi
+    while IFS= read -r -p "$question $options: " answer; do
+        case "$answer" in
+            '') [[ "$default" == yes ]]; return ;;
+            [Yy]|[Yy][Ee][Ss]|[Tt]|[Tt][Aa][Kk]) return 0 ;;
+            [Nn]|[Nn][Oo]|[Nn][Ii][Ee]) return 1 ;;
+        esac
+        installer_message 'Enter yes or no.\n' 'Wpisz „tak” lub „nie”.\n'
+    done
+    return 2
+}
+
+report_installation() {
+    if [[ "$polish_messages" == true && "$phase" == completed && "$source" != - && "$source" != "$selected" ]]; then
+        printf '\nZaktualizowano iLogView do wersji %s. Katalog instalacji: %s\n' "$selected" "$destination"
+    elif [[ "$update" == true || "$rollback" == true ]]; then
+        installer_message '\niLogView %s — installation directory: %s\n' '\niLogView %s — katalog instalacji: %s\n' "$selected" "$destination"
+    else
+        printf '\niLogView %s — installation directory: %s\n' "$selected" "$destination"
+    fi
+    "${bootstrap[@]}" port "$destination"
+}
+
+acquire_lock() {
+    local lock="$destination.install-operation.lock"
+    mkdir -p -- "$destination_parent" || fail 'Could not create the installation parent directory.'
+    [[ ! -L "$lock" && ( ! -e "$lock" || -f "$lock" ) ]] || fail 'Invalid installer lock file.'
+    exec 9<>"$lock" || fail 'Could not open the installer lock.'
+    "${bootstrap[@]}" lock "$destination" 9 || fail 'Could not acquire the installer lock.'
+    legacy_guard="$destination.install.lock"
+    [[ $("${bootstrap[@]}" journal-read "$destination") == "$journal" ]] || fail 'The installer state changed. Run the command again.'
+    cd -P -- "$destination_parent" || fail 'Could not enter the installation parent directory.'
+}
+
+write_phase() {
+    "${bootstrap[@]}" journal-write "$destination" "$1" "$source" "$selected" "$backup_choice" "$archive_hash" "$previous_snapshot" \
+        || fail 'Could not record the installer operation.'
+    phase=$1
+}
+
+read_snapshot() {
+    snapshot=$("${bootstrap[@]}" rb-info "$destination") || fail 'Could not read the rollback backup.'
+    read -r snapshot_from snapshot_to snapshot_time <<< "$snapshot"
+}
+
+matching_snapshot() {
+    [[ -n "$snapshot" && "$backup_choice" == yes && "$snapshot_from" == "$source"
+        && "$snapshot_to" == "$selected" && "$snapshot" != "$previous_snapshot" ]]
+}
+
+recovery_command() {
+    installer_message 'To retry rollback, run:\n  bash %q --rollback --directory %q\n' \
+        'Aby ponowić przywracanie, uruchom:\n  bash %q --rollback --directory %q\n' "$destination.rollback/install.sh" "$destination"
+}
+
+restore_snapshot() {
+    installer_message 'Rollback backup: iLogView %s, saved at %s.\n' \
+        'Kopia zapasowa iLogView %s z %s (UTC).\n' "$snapshot_from" "$snapshot_time"
+    installer_message 'Restoring will permanently discard all current data and changes made after that time.\n' \
+        'Przywrócenie kopii bezpowrotnie usunie dane i zmiany wprowadzone po tej dacie.\n'
+    if ! interactive; then
+        installer_message 'Run rollback in a terminal to confirm the restore.\n' 'Uruchom przywracanie w terminalu, aby je potwierdzić.\n'
+        return 1
+    fi
+    if ! confirm "$(installer_message 'Restore iLogView %s from the rollback backup?' 'Przywrócić teraz wersję %s?' "$snapshot_from")" no; then
+        installer_message 'Rollback cancelled.\n' 'Anulowano przywracanie.\n'
+        return 2
+    fi
+    if [[ -z "$legacy_guard" ]]; then acquire_lock; fi
+    local confirmed_snapshot=$snapshot restore_launcher=$script_path
+    read_snapshot
+    [[ "$snapshot" == "$confirmed_snapshot" ]] || fail 'The rollback backup has changed. Run --rollback again.'
+    "${bootstrap[@]}" rb-details "$destination" >/dev/null || return 1
+    write_phase rollback
+    if [[ ! -f "$restore_launcher" ]]; then restore_launcher="$destination.rollback/install.sh"; fi
+    if "${bootstrap[@]}" rb-restore "$destination" "$restore_launcher"; then
+        "${bootstrap[@]}" journal-clear "$destination" || return 1
+        selected=$snapshot_from
+        report_installation
+        return 0
+    fi
+    recovery_command
+    return 1
+}
+
+update_failed() {
+    local result=$1
+    if [[ "$source" != - && "$source" != "$selected" ]]; then
+        installer_message 'The update to iLogView %s failed.\n' 'Aktualizacja iLogView do wersji %s nie powiodła się.\n' "$selected" >&2
+        if [[ "$backup_choice" == yes ]]; then
+            read_snapshot
+            matching_snapshot || exit "$result"
+            if restore_snapshot; then
+                installer_message 'The update failed and iLogView %s was restored.\n' \
+                    'Aktualizacja nie powiodła się. Przywrócono iLogView w wersji %s.\n' "$selected" >&2
+            elif [[ "$phase" != rollback ]]; then
+                recovery_command
+            fi
+        fi
+    fi
+    exit "$result"
+}
+
+complete_operation() {
+    if [[ "$source" != - && "$source" != "$selected" && "$backup_choice" == no && -n "$previous_snapshot" ]]; then
+        read_snapshot
+        if [[ -n "$snapshot" ]]; then
+            [[ "$snapshot" == "$previous_snapshot" ]] || fail 'The rollback backup has changed since this update began.'
+            "${bootstrap[@]}" rb-drop "$destination"
+        fi
+    fi
+    "${bootstrap[@]}" journal-clear "$destination"
+    report_installation
+}
+
+run_runtime() {
+    write_phase runtime
+    cd -P -- "$destination"
+    local result=0
+    bash ./runtime.sh ${runtime_args[@]+"${runtime_args[@]}"} || result=$?
+    cd -P -- "$destination_parent"
+    if ((result != 0)); then update_failed "$result"; fi
+    write_phase completed
+    complete_operation
+}
+
+app_state() {
+    local project_id container
+    [[ -f "$destination/.docker.env" ]] || return 0
+    project_id=$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' "$destination/.docker.env")
+    [[ "$project_id" =~ ^[a-z0-9][a-z0-9_-]{0,50}$ ]] || return 0
+    container=$(docker ps -aq --filter "label=com.docker.compose.project=$project_id" \
+        --filter "label=com.docker.compose.project.working_dir=$destination" \
+        --filter 'label=com.docker.compose.service=app')
+    if [[ "$container" =~ ^[a-f0-9]{12,64}$ ]]; then
+        docker inspect --format '{{.Image}} {{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' "$container"
+    fi
+}
+
+prepare_runtime_args() {
+    if [[ ! -f "$destination/.docker.env" ]]; then
+        interactive || fail 'Run the first install in a terminal to set the admin password.'
+        runtime_args+=(--project "$project")
+        if [[ "$has_url" == false ]]; then
+            address=$bind
+            if [[ "$address" == 0.0.0.0 ]]; then
+                address=
+                if command -v ip >/dev/null; then
+                    address=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i=1;i<NF;i++) if ($i=="src") {print $(i+1); exit}}' || true)
+                fi
+                if [[ -z "$address" ]] && command -v hostname >/dev/null; then
+                    address=$(hostname -I 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) {print $i; exit}}' || true)
+                fi
+            fi
+            default_url="http://${address:-localhost}:$port"
+            read -r -p "Enter the iLogView URL your iPhone can reach [$default_url]: " url
+            url=${url:-$default_url}
+            has_url=true
+        fi
+    fi
+    if [[ "$has_url" == true ]]; then
+        url=${url%/}
+        [[ "$url" =~ ^https?://([a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?|\[[a-fA-F0-9:]+\])(:[0-9]{1,5})?$ ]] || fail 'Enter a full HTTP or HTTPS URL without a path.'
+        if [[ "$url" == http://* && ! -f "$destination/.docker.env" ]]; then
+            if [[ "$url" =~ :([0-9]{1,5})$ ]]; then
+                url_port=${BASH_REMATCH[1]}
+                if [[ "$explicit_port" == false ]]; then port=$url_port; fi
+            elif [[ "$explicit_port" == false ]]; then
+                port=80
+            elif ((port != 80)); then
+                url="$url:$port"
+            fi
+            explicit_port=true
+        fi
+        runtime_args+=(--url "$url")
+    fi
+    if [[ "$explicit_port" == true ]]; then runtime_args+=(--port "$port"); fi
+}
+
+journal=$("${bootstrap[@]}" journal-read "$destination")
+phase= source= selected= backup_choice=no archive_hash= previous_snapshot=
+if [[ -n "$journal" ]]; then
+    read -r phase source selected backup_choice archive_hash <<< "${journal%%$'\n'*}"
+    if [[ "$journal" == *$'\n'* ]]; then previous_snapshot=${journal#*$'\n'}; fi
+fi
+
+if [[ "$rollback" == true ]]; then
+    read_snapshot
+    if [[ "$phase" == rollback && -z "$snapshot" ]]; then
+        [[ $("${bootstrap[@]}" installed "$destination" "$script_path") == "$source" ]] || fail 'The rollback backup is missing.'
+        interactive || fail 'Run rollback in a terminal.'
+        acquire_lock
+        "${bootstrap[@]}" journal-clear "$destination"
+        selected=$source
+        report_installation
+        exit 0
+    fi
+    [[ -n "$snapshot" ]] || fail "$(installer_message 'No rollback backup is available for this installation.' 'Brak kopii zapasowej dla tej instalacji.')"
+    if [[ -n "$phase" ]]; then
+        matching_snapshot || fail 'No rollback backup matches the pending operation.'
+    else
+        if [[ -e "$destination" ]]; then
+            [[ $("${bootstrap[@]}" installed-metadata "$destination") == "$snapshot_to" ]] || fail 'The rollback backup does not match the installed release.'
+        elif [[ "$script_path" != "$destination.rollback/install.sh" ]]; then
+            recovery_command
+            fail 'The installation directory is missing. Use the launcher saved with the rollback backup.'
+        fi
+        source=$snapshot_from selected=$snapshot_to backup_choice=yes archive_hash=-
+    fi
+    result=0
+    restore_snapshot || result=$?
+    if ((result == 2)); then exit 0; fi
+    exit "$result"
+fi
+
+if [[ "$phase" == rollback ]]; then
+    recovery_command
+    fail 'A rollback is in progress.'
+fi
+
+if [[ -n "$phase" ]]; then
+    [[ -z "$requested" || "$requested" == "$selected" ]] || fail "An interrupted operation targets iLogView $selected. Resume that version first."
+    if [[ "$source" != - && "$source" != "$selected" ]]; then
+        [[ "$update" == true ]] || fail "An update to iLogView $selected is pending. Run --update to resume it."
+        installer_message 'Pending iLogView update: %s to %s.\n' 'Aktualizacja iLogView z %s do %s czeka na dokończenie.\n' "$source" "$selected"
+        if ! interactive; then
+            installer_message 'Run --update in a terminal to resume.\n' 'Uruchom --update w terminalu, aby wznowić aktualizację.\n'
+            exit 0
+        fi
+    fi
+    acquire_lock
+    "${bootstrap[@]}" recover "$destination" "$script_path"
+    installed=$("${bootstrap[@]}" installed "$destination" "$script_path")
+    [[ "${installed:--}" == "$source" || "$installed" == "$selected" ]] || fail 'The installation does not match the pending operation.'
+    if [[ "$phase" == completed || "$phase" == runtime || ( "$phase" == ready && "$installed" == "$selected" && "$source" != "$selected" ) ]]; then
+        [[ "$installed" == "$selected" ]] || fail 'The pending release is missing.'
+        if [[ "$phase" == completed ]]; then
+            complete_operation
+        else
+            if [[ "$backup_choice" == yes ]]; then
+                read_snapshot
+                matching_snapshot || fail 'The pending rollback backup is missing or has changed.'
+            fi
+            prepare_runtime_args
+            run_runtime
+        fi
+        exit 0
+    fi
+    requested=$selected
+else
+    installed=$("${bootstrap[@]}" installed "$destination" "$script_path")
+    source=${installed:--}
+    if [[ "$update" == true ]]; then
+        [[ -n "$installed" ]] || fail 'No iLogView installation was found in the selected directory. For a fresh install, omit --update.'
+        if [[ -n "$requested" && $("${bootstrap[@]}" compare "$requested" "$installed") == older ]]; then
+            fail 'Downgrading could damage application data. Use --rollback to restore a matching backup.'
+        fi
+        selected=$("${bootstrap[@]}" discover "$requested" "$work/release-discovery.json")
+        installer_message 'Installed iLogView version: %s\nPublished iLogView version: %s\n' \
+            'Zainstalowana wersja iLogView: %s\nOpublikowana wersja iLogView: %s\n' "$installed" "$selected"
+        comparison=$("${bootstrap[@]}" compare "$selected" "$installed")
+        if [[ "$comparison" == older ]]; then
+            if [[ -n "$requested" ]]; then fail 'Downgrading could damage application data.'; fi
+            installer_message 'No newer release is available.\n' 'Brak nowszej wersji.\n'
+            exit 0
+        fi
+        if [[ "$comparison" == newer ]]; then
+            installer_message 'An update to iLogView %s is available.\n' 'Dostępna jest aktualizacja iLogView do wersji %s.\n' "$selected"
+            if ! interactive; then
+                installer_message 'Run --update in a terminal to apply the update.\n' 'Uruchom --update w terminalu, aby przeprowadzić aktualizację.\n'
+                exit 0
+            fi
+            if ! confirm "$(installer_message 'Update iLogView from %s to %s?' 'Zaktualizować z %s do %s?' "$installed" "$selected")" no; then
+                installer_message 'Update cancelled.\n' 'Anulowano aktualizację.\n'
+                exit 0
+            fi
+            read_snapshot
+            previous_snapshot=$snapshot
+            if [[ -n "$snapshot" ]]; then
+                installer_message 'If you skip the new backup, the existing copy of iLogView %s will be deleted after the update to %s succeeds. You will have no backup to return to %s.\n' \
+                    'Masz kopię wersji %s. Jeśli wybierzesz «nie», po udanej aktualizacji do %s usuniemy tę kopię. Powrót do wersji %s nie będzie możliwy.\n' \
+                    "$snapshot_from" "$selected" "$installed"
+            fi
+            answer=0
+            confirm "$(installer_message 'Create a rollback backup of %s?' 'Utworzyć kopię umożliwiającą powrót do %s?' "$installed")" yes || answer=$?
+            case "$answer" in
+                0) backup_choice=yes ;;
+                2) installer_message 'Update cancelled.\n' 'Anulowano aktualizację.\n'; exit 0 ;;
+            esac
+        elif [[ "$has_url" == false && "$explicit_port" == false && ${#runtime_args[@]} == 0
+            && ${ILOGVIEW_CATALOG_URL+x} != x && ${ILOGVIEW_SIGNING_KEYS+x} != x && -f "$destination/.docker.env" ]]; then
+            app=$(app_state)
+            read -r live_image live_status live_health <<< "$app"
+            saved_image=$("${bootstrap[@]}" image "$destination")
+            if [[ "$live_image" == "$saved_image" && "$live_status" == running && "$live_health" == healthy ]]; then
+                installer_message 'No newer release is available.\n' 'Brak nowszej wersji.\n'
+                exit 0
+            fi
+            if [[ ( "$live_image" == "$saved_image" || "$live_status" != running ) \
+                && ( "$requested" != "$installed" || "$live_status" == exited || ! -t 0 || ! -t 1 ) ]]; then
+                installer_message 'No newer release is available. The managed app is not running its healthy release.\n' \
+                    'Brak nowszej wersji. Aplikacja nie działa prawidłowo.\n'
+                installer_message 'To repair the current installation, run:\n  bash %q --directory %q\n' \
+                    'Aby naprawić instalację, uruchom:\n  bash %q --directory %q\n' "$script_path" "$destination"
+                exit 0
+            fi
+            installer_message 'Finishing the interrupted installation of iLogView %s.\n' \
+                'Dokańczanie przerwanej instalacji iLogView %s.\n' "$installed"
+        fi
+        requested=$selected
+    elif [[ -n "$installed" && -z "$requested" ]]; then
+        requested=$installed
+    fi
+    if [[ ! -f "$destination/.docker.env" ]] && ! interactive; then
+        fail 'Run the first install in a terminal to set the admin password.'
+    fi
+    acquire_lock
+    [[ $("${bootstrap[@]}" installed "$destination" "$script_path") == "$installed" ]] || fail 'The installed release changed. Run the command again.'
+    if [[ -n "$selected" && "$selected" != "$source" && "$source" != - ]]; then
+        read_snapshot
+        [[ "$snapshot" == "$previous_snapshot" ]] || fail 'The rollback backup has changed. Run --update again.'
     fi
 fi
 
-if [[ ! -f "$destination/.docker.env" ]]; then
-    runtime_args+=(--project "$project")
-    if [[ "$has_url" == false ]]; then
-        address=$bind
-        if [[ "$address" == 0.0.0.0 ]]; then
-            address=
-            if command -v ip >/dev/null; then
-                address=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i=1;i<NF;i++) if ($i=="src") {print $(i+1); exit}}' || true)
-            fi
-            if [[ -z "$address" ]] && command -v hostname >/dev/null; then
-                address=$(hostname -I 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/) {print $i; exit}}' || true)
-            fi
-        fi
-        default_url="http://${address:-localhost}:$port"
-        read -r -p "Enter the iLogView URL your iPhone can reach [$default_url]: " url
-        url=${url:-$default_url}
-        has_url=true
-    fi
-fi
-if [[ "$has_url" == true ]]; then
-    url=${url%/}
-    [[ "$url" =~ ^https?://([a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?|\[[a-fA-F0-9:]+\])(:[0-9]{1,5})?$ ]] || fail 'Enter a full HTTP or HTTPS URL without a path.'
-    if [[ "$url" == http://* && ! -f "$destination/.docker.env" ]]; then
-        if [[ "$url" =~ :([0-9]{1,5})$ ]]; then
-            url_port=${BASH_REMATCH[1]}
-            if [[ "$explicit_port" == false ]]; then port=$url_port; fi
-        elif [[ "$explicit_port" == false ]]; then
-            port=80
-        elif ((port != 80)); then
-            url="$url:$port"
-        fi
-        explicit_port=true
-    fi
-    runtime_args+=(--url "$url")
-fi
-if [[ "$explicit_port" == true ]]; then runtime_args+=(--port "$port"); fi
+prepare_runtime_args
 
 printf 'Preparing the release verifier in Docker.\n'
 docker buildx build --builder default --load --iidfile "$work/fetcher-id" "$work/builder"
@@ -650,8 +2133,11 @@ write_mount="type=volume,source=$volume,target=/workspace"
 read_mount="$write_mount,readonly"
 printf 'Downloading and verifying the iLogView release in Docker.\n'
 "${run[@]}" --mount "$write_mount" "$fetcher" fetch "$requested" "$release_public_key" > "$work/controls.json"
-selected=$(python3 "$work/builder/bootstrap.py" check "$destination" "$work/controls.json" "$update" "$script_path")
-archive_hash=$(python3 "$work/builder/bootstrap.py" archive-hash "$work/controls.json")
+verified=$("${bootstrap[@]}" check "$destination" "$work/controls.json" "$update" "$script_path")
+verified_archive=$("${bootstrap[@]}" archive-hash "$work/controls.json")
+[[ -z "$selected" || "$verified" == "$selected" ]] || fail 'The verified release does not match the selected version.'
+[[ -z "$archive_hash" || "$verified_archive" == "$archive_hash" ]] || fail 'The verified archive does not match the pending update.'
+selected=$verified archive_hash=$verified_archive
 tag="ilogview-release:$archive_hash"
 
 existing=$(docker image inspect --format '{{.Id}} {{index .Config.Labels "org.ilogview.release.archive"}}' "$tag" 2>/dev/null) || existing=
@@ -663,10 +2149,35 @@ if [[ -z "$existing" ]]; then
 fi
 read -r image_id image_hash <<< "$existing"
 [[ "$image_id" =~ ^sha256:[a-f0-9]{64}$ && "$image_hash" == "$archive_hash" ]] || fail 'The Docker image does not match the verified archive.'
-# Activation can replace the directory that contains the caller's working directory.
-cd -P -- "$destination_parent"
-python3 "$work/builder/bootstrap.py" activate "$destination" "$work/controls.json" "$update" "$image_id" "$script_path"
-cd -P -- "$destination"
-bash ./runtime.sh "${runtime_args[@]}"
-printf '\niLogView %s — installation directory: %s\n' "$selected" "$destination"
-python3 "$work/builder/bootstrap.py" port "$destination"
+if [[ -z "$phase" ]]; then write_phase prepared; fi
+if [[ "$backup_choice" == yes ]]; then
+    read_snapshot
+    if ! matching_snapshot; then
+        [[ "$phase" == prepared && "$snapshot" == "$previous_snapshot" ]] || fail 'The pending rollback backup is missing or has changed.'
+        installer_message 'Creating a rollback backup of iLogView %s.\n' 'Tworzenie kopii zapasowej iLogView %s.\n' "$source"
+        source_archive=$("${bootstrap[@]}" archive-hash "$destination/.ilogview-public")
+        capture_result=0
+        "${bootstrap[@]}" rb-capture "$destination" "$source" "$selected" "$script_path" \
+            || capture_result=$?
+        if ((capture_result != 0)); then
+            # Status 3 means the original services and volumes were verified after cleanup.
+            if ((capture_result == 3)) &&
+                failed_source=$("${bootstrap[@]}" installed "$destination" "$script_path") &&
+                failed_archive=$("${bootstrap[@]}" archive-hash "$destination/.ilogview-public") &&
+                failed_snapshot=$("${bootstrap[@]}" rb-info "$destination") &&
+                [[ "$failed_source" == "$source" && "$failed_archive" == "$source_archive"
+                    && "$failed_snapshot" == "$previous_snapshot" ]]; then
+                "${bootstrap[@]}" journal-clear "$destination"
+            fi
+            fail "$(installer_message 'The rollback backup could not be created. The update has not been applied.' \
+                'Nie udało się utworzyć kopii zapasowej. Aktualizacja nie została zastosowana.')"
+        fi
+        read_snapshot
+        matching_snapshot || fail 'The new rollback backup does not match the update.'
+    fi
+fi
+write_phase ready
+result=0
+"${bootstrap[@]}" activate "$destination" "$work/controls.json" "$update" "$image_id" "$script_path" pending || result=$?
+if ((result != 0)); then update_failed "$result"; fi
+run_runtime

@@ -41,32 +41,51 @@ The installer prints the web panel URL and port. Open that URL and sign in as `a
 
 ## Update
 
-The default installation directory is `~/ilogview`. Run the update from your home directory. Activation replaces the installation directory, so a terminal inside it can lose its working directory.
+Run the installer from your home directory to check for a Core update. The default installation directory is `~/ilogview`.
 
 ```bash
 cd "$HOME" && bash "$HOME/ilogview/install.sh" --update
 ```
 
-To select a specific release, pass its version.
+If a newer release is available, the installer shows your current version and the proposed version. Press Enter to cancel, or confirm to continue. It then asks whether to save a rollback copy of your current installation. Press Enter to make the copy. A scheduled or non-interactive check can report the available version. Applying an update requires a terminal.
+
+The installer prepares the new image while your panel is running. It saves the previous Docker image and stops the services while copying the database, settings, installed modules and application files in storage. The panel is unavailable while services stop, data is copied and the new version starts. The copy also includes the installation's managed HTTPS certificates and configuration when present. Allow enough disk space for the new copy alongside the existing one. If the requested copy fails, the installer reports the error and restarts the services that were running.
+
+There is one rollback copy per installation, stored beside it (by default `~/ilogview.rollback/`). It contains your HomeKit data and application key. Its directories have mode `0700` and its saved files `0600`. If you skip the copy, the installer names any existing copy that it will remove after the update succeeds. You will then have no rollback copy for this update.
+
+To select a specific published release, pass its version.
 
 ```bash
 cd "$HOME" && bash "$HOME/ilogview/install.sh" --update 0.1.0-beta.26
 ```
 
-Updates keep your admin password, data, and Docker volumes. The installer rejects downgrades.
+### First update with an older installer
 
-If an earlier update stopped with `getwd` or a working directory error, leave the old directory and retry with the current installer. You can retry even if the new release files are already in place.
+If you installed beta.25 or beta.26 with the earlier installer, download the new script **outside** the installation directory and use it for the first update. Keep this copy if your server is already up to date. After the first upgrade with it, use the installed `~/ilogview/install.sh` for subsequent updates. The same external command can resume an earlier update interrupted by a working-directory (`getwd`) error.
 
 ```bash
-cd "$HOME" && (
-    ilogview_installer=$(mktemp /tmp/ilogview-update.XXXXXXXX) &&
-    trap 'rm -f -- "$ilogview_installer"' EXIT &&
-    curl -fsSL -o "$ilogview_installer" https://raw.githubusercontent.com/dzikypl/iLogView/main/install.sh &&
-    bash "$ilogview_installer" --update --directory "$HOME/ilogview"
-)
+cd "$HOME" &&
+curl -fsSL -o ilogview-installer.sh https://raw.githubusercontent.com/dzikypl/iLogView/main/install.sh &&
+bash ./ilogview-installer.sh --update --directory "$HOME/ilogview"
 ```
 
 For a custom installation directory, replace `"$HOME/ilogview"` with its absolute path.
+
+### Roll back an update
+
+If an upgrade fails after a rollback copy was made, the installer offers to restore it immediately. If you discover a problem later, run:
+
+```bash
+cd "$HOME" && bash "$HOME/ilogview/install.sh" --rollback
+```
+
+Check the version and time shown before confirming. **Restoring replaces the current data with the saved data. Readings and changes made after that time will be lost.** The installer restores the previous release, starts the services and checks the panel. It can do this without accessing GitHub. An interrupted restore can be retried. The copy is removed once the restored installation passes its checks.
+
+If the installation directory is unavailable after an interruption, use the recovery script stored with the copy:
+
+```bash
+bash "$HOME/ilogview.rollback/install.sh" --rollback --directory "$HOME/ilogview"
+```
 
 ## Modules
 
