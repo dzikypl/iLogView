@@ -105,3 +105,7 @@ ILOGVIEW_CATALOG_URL= bash ~/ilogview/runtime.sh
 ```
 
 Core reports a catalog error if a configured remote source is unavailable. Your installed modules still work.
+
+## For developers
+
+Add your own page to the panel with a module, or check support for custom dashboard widgets. [Developer guides and example code](./developers/).
