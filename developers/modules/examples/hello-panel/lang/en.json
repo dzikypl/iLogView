@@ -1,4 +1,9 @@
 {
   "name": "Hello Panel",
-  "message": "The module is running."
+  "message": "The module is running.",
+  "form.name": "Name",
+  "form.preview": "Preview greeting",
+  "form.name_required": "Enter your name.",
+  "form.name_too_long": "Enter 60 characters or fewer.",
+  "form.greeting": "Hello, :name!"
 }

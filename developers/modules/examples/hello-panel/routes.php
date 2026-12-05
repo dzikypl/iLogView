@@ -1,5 +1,7 @@
 <?php
 
 use Illuminate\Support\Facades\Route;
+use ExampleAuthor\HelloPanel\HelloPanelController;
 
-Route::view('/', 'hello-panel::index')->name('index');
+Route::get('/', [HelloPanelController::class, 'index'])->name('index');
+Route::post('/preview', [HelloPanelController::class, 'preview'])->name('preview');

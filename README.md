@@ -108,4 +108,4 @@ Core reports a catalog error if a configured remote source is unavailable. Your 
 
 ## For developers
 
-Add your own page to the panel with a module, or check support for custom dashboard widgets. [Developer guides and example code](./developers/).
+Build a panel module with a form controller or write a PHP widget that displays a HomeKit battery reading. Both guides include the complete class and instructions for trying it on a test installation. [For developers](./developers/).

@@ -1,4 +1,9 @@
 {
   "name": "Przykładowy panel",
-  "message": "Moduł działa."
+  "message": "Moduł działa.",
+  "form.name": "Imię",
+  "form.preview": "Pokaż powitanie",
+  "form.name_required": "Wpisz imię.",
+  "form.name_too_long": "Wpisz maksymalnie 60 znaków.",
+  "form.greeting": "Cześć, :name!"
 }

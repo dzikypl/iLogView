@@ -2,8 +2,8 @@
 
 ## Build a module (plugin)
 
-The Hello Panel example adds a page to the iLogView menu. Package the example, install it on a test instance and change the page to try your first update. [Build and install Hello Panel](./modules/README.md) · [Browse the example](./modules/examples/hello-panel/).
+Hello Panel adds a page to the menu. Its controller displays a form, validates a name and shows a greeting after the browser returns to the page. [Build the module](./modules/README.md) · [Read the controller method by method](./modules/controller.md).
 
-## Dashboard widgets
+## Write a dashboard widget class
 
-Dashboards 1.17.0 includes a gallery of built-in widgets. The guide to importing your own widget, with a working car battery example, will appear here with the first public Dashboards release that supports file import. [See the available Dashboards package](../modules/).
+A native widget in Dashboards 1.17.0 is a PHP class in the module's `src/` directory. The Battery Level example declares a HomeKit reading, checks the selected source and displays its latest value. [Read the complete class and how its methods work](./widgets/README.md) · [Run it on a test dashboard](./widgets/try-it.md).
