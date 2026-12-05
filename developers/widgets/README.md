@@ -67,13 +67,32 @@ Dashboards scans the module's `src/` directory for `*Widget.php` files in `ILogV
 | `NAME`, `DESCRIPTION` | English and Polish text for the gallery. |
 | `RENDERER` | `value` selects the built-in numeric readout and its markup. |
 | `EXAMPLE` | A demo value and unit for the gallery and the editor's sample. The live unit comes from the registered characteristic. |
-| `ROLES` | The definition of the `value` role. `binding: source` and `access: read` describe a reading. `permissions` requires a readable characteristic, `characteristics` selects the HomeKit battery type `68`, and `formats` requires `uint8`. `required` marks the role as required. |
+| `ROLES` | The definition of the `value` role. `binding: source` and `access: read` describe a reading. `permissions` requires a readable characteristic, `characteristics` selects the HomeKit battery type `'68'`, and `formats` requires `uint8`. `required` marks the role as required. [Find a HomeKit characteristic code](#find-a-homekit-characteristic-code). |
 
 The gallery, editor and display use the inherited `metadata(bool $includeThumbnail = true, string $locale = 'pl'): array`. `ComponentCatalog` requests the descriptor for the gallery and editor. `Display` requests it without thumbnails for the rendered board. The descriptor contains the localized name and description, renderer, roles, example, defaults and settings fields. The class supplies no thumbnail image, so the gallery renders its sample with the same `value` renderer.
 
 The constants and `fields()` are protected because the base class reads them while building that descriptor. The catalog calls the public `issues()` method on the resulting widget instance when it checks a draft. You provide those two methods in your class and inherit the standard metadata and source-matching behavior from `WidgetComponent`.
 
 The `value` renderer owns the tile's HTML. In 1.17.0, declaring a new renderer name or a `MARKUP` constant on this class cannot add a rendering path. For a visual variation, `RULES` can add CSS scoped to this widget's root and descendants. This example uses the standard renderer styles.
+
+## Find a HomeKit characteristic code
+
+Apple assigns a type to each standard characteristic in the HomeKit Accessory Protocol (HAP). In Apple's table, search for `BatteryLevel`. Its hexadecimal code is `0x68` and its full type UUID is `00000068-0000-1000-8000-0026BB765291`. Every accessory that exposes this standard battery reading uses the same type. The reading itself might be 72%. [Apple's table of HAP codes, with Battery Level highlighted](https://github.com/apple/HomeKitADK/blob/fb201f98f5fdc7fef6a455054f08b59cca5d1ec8/HAP/HAPCharacteristicTypes.c#L97) · [Apple's catalog of characteristic names and meanings](https://developer.apple.com/documentation/homekit/characteristic-types).
+
+In the widget's `characteristics` array, write each short code as a **quoted uppercase hexadecimal string**. Drop the `0x` prefix and leading zeros, and keep the hexadecimal digits. For example, write `'68'` for battery percentage and `'6B'` for ambient light. The matcher compares these strings strictly.
+
+| What the widget reads | Entry in the role |
+| --- | --- |
+| Battery percentage | `'characteristics' => ['68']` |
+| Low-battery warning | `'characteristics' => ['79']` |
+| Charging state | `'characteristics' => ['8F']` |
+| Current temperature | `'characteristics' => ['11']` |
+| Relative humidity | `'characteristics' => ['10']` |
+| Ambient light level | `'characteristics' => ['6B']` |
+
+To check a particular accessory, open the browser's **Network** panel and reload the dashboard editor while signed in. Open the response to `GET /m/dashboards/api/devices/{deviceId}/inventory?widgets=1`. If a different collector supplies the reading, select it under **Reading sources** and inspect its `/inventory` request. Find the accessory and characteristic in the `inventory` array. Read `uuid` for the type, `format` for the value format and `readable` for read access. For example, a readable temperature row with format `float` calls for `'characteristics' => ['11']` and `'formats' => ['float']`. The nearby `characteristicUUID` identifies that particular instance and `characteristicId` is its local database ID.
+
+For a full type UUID ending in `-0000-1000-8000-0026BB765291`, take the first eight digits and drop their leading zeros to get the key. A manufacturer-specific UUID with a different suffix has no short key in the Dashboards 1.17.0 source matcher.
 
 ## How a reading reaches the tile
 
