@@ -849,6 +849,21 @@ def rb_running(container):
     return container['State']['Running'] or container['State']['Restarting']
 
 
+def module_services(root):
+    settings = rb_settings(root)
+    _, image = rb_controls(root)
+    containers = {rb_service(item): item for item in rb_containers(root, settings['project']) if not rb_oneoff(item)}
+    names = ('app', 'modules', 'reverb', 'live')
+    require(all(name in containers and containers[name]['State']['Running'] and containers[name]['Image'] == image
+                for name in names), 'Start the managed application, module worker, Reverb and Live before updating modules.')
+    for service in names:
+        mounted = {item['Destination']: item.get('Name') for item in containers[service]['Mounts']}
+        expected = {'/var/www/html/storage': 'storage', **{f'/var/lib/ilogview/{name}': name for name in ('database', 'modules', 'config')}}
+        require(all(mounted.get(path) == f'{settings["project"]}_{volume}' for path, volume in expected.items()),
+                'Managed Docker services do not share the expected persistent volumes.')
+    print(*(containers[name]['Id'] for name in ('app', 'reverb', 'live')))
+
+
 def rb_volume_inventory(project, containers):
     allowed = {f'{project}_{name}' for name in RB_VOLUMES}
     named = set(rb_docker('volume', 'ls', '-q').stdout.decode().split())
@@ -1622,6 +1637,8 @@ def main():
         image = (Path(arguments[0]) / 'docker/image-id').read_text().strip()
         require(image.startswith('sha256:') and SHA.fullmatch(image[7:]), 'Invalid Docker image ID.')
         print(image)
+    elif command == 'module-services':
+        module_services(Path(arguments[0]))
     elif command == 'lock':
         operation_lock(Path(arguments[0]), int(arguments[1]))
     elif command == 'journal-read':
@@ -1905,6 +1922,7 @@ complete_operation() {
     fi
     "${bootstrap[@]}" journal-clear "$destination"
     report_installation
+    if [[ "$update" == true ]]; then update_installed_modules "$selected"; fi
 }
 
 run_runtime() {
@@ -1929,6 +1947,229 @@ app_state() {
     if [[ "$container" =~ ^[a-f0-9]{12,64}$ ]]; then
         docker inspect --format '{{.Image}} {{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' "$container"
     fi
+}
+
+module_step() {
+    local container=$1
+    shift
+    docker exec -i --user 33:33 --workdir /var/www/html "$container" ilogview-entrypoint \
+        php -d display_errors=0 -d log_errors=0 -- "$@" 2>/dev/null <<'PHP'
+<?php
+use App\Data\DataContext;
+use App\Data\DataDB;
+use App\Data\DataScopeBusy;
+use App\Modules\ModuleCatalog;
+use App\Modules\ModuleError;
+use App\Modules\ModuleInstallLock;
+use App\Modules\ModuleOperations;
+use App\Modules\ModuleRegistry;
+use App\Modules\ModuleRuntime;
+use App\Modules\VersionConstraint;
+use ILogViewModule\Dashboards\BootstrapSignature;
+
+function safeModuleError(mixed $key): string
+{
+    return is_string($key) && preg_match('/\Acore\.modules\.[a-z_]+\z/', $key) ? $key : 'core.modules.error_operation_failed';
+}
+
+try {
+    require 'vendor/autoload.php';
+    $application = require 'bootstrap/app.php';
+    $application->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+    [, $version, $command] = $argv;
+    if (config('ilogview.edition') !== 'core' || config('ilogview.version') !== $version
+        || trim((string) @file_get_contents('/var/lib/ilogview/config/core.version')) !== $version) {
+        echo "The running application and its database must match the installed Core release.\n";
+        exit(1);
+    }
+    $result = app(ModuleInstallLock::class)->shared(function () use ($argv, $command, $version) {
+        $installed = app(ModuleRegistry::class)->all();
+        if (!app(ModuleRuntime::class)->matches($installed)) {
+            return ['wait'];
+        }
+        $operations = app(ModuleOperations::class);
+        if ($command === 'status') {
+            [, , , $module, $target, $id] = $argv;
+            $audit = json_decode((string) file_get_contents($operations->root().'/'.$id.'.json'), true, 32, JSON_THROW_ON_ERROR);
+            if (in_array($audit['state'] ?? '', ['pending', 'running'], true)) {
+                return ['wait'];
+            }
+            if (($audit['id'] ?? null) !== $id || ($audit['state'] ?? null) !== 'succeeded' || ($audit['module_id'] ?? null) !== $module
+                || ($audit['trusted'] ?? true) || empty($audit['signature']) || !is_file($audit['backup'] ?? '')) {
+                return ['rejected', $module, $target, safeModuleError($audit['error_key'] ?? null)];
+            }
+            $state = DataDB::table('module_states')->where('module_id', $module)->first();
+            if (($installed[$module]['version'] ?? null) !== $target || ($state->prepared_version ?? null) !== $target) {
+                return ['rejected', $module, $target, 'core.modules.error_preparation_pending'];
+            }
+
+            return ['updated', $module, $target];
+        }
+        if (app()->isDownForMaintenance() || app(DataContext::class)->suspension() !== null) {
+            return ['blocked'];
+        }
+        if ($command === 'key') {
+            if (!isset($installed['dashboards']) || !is_callable([BootstrapSignature::class, 'publicKey'])) {
+                return ['done'];
+            }
+            try {
+                $key = BootstrapSignature::publicKey();
+            } catch (Throwable) {
+                return ['key-failed'];
+            }
+
+            return is_string($key) && preg_match('/\A[A-Za-z0-9+\/]{43}=\z/', $key) ? ['key', $key] : ['key-failed'];
+        }
+        $installed = array_diff_key($installed, array_fill_keys(array_slice($argv, 3), true));
+        if ($installed === []) {
+            return ['done'];
+        }
+        $catalog = app(ModuleCatalog::class);
+        $updates = [];
+        foreach ($catalog->all() as $candidate) {
+            $id = $candidate['id'];
+            $current = $updates[$id]['version'] ?? $installed[$id]['version'] ?? null;
+            if ($current !== null && version_compare($candidate['version'], $current, '>')
+                && VersionConstraint::matches($version, $candidate['core'] ?? '*')
+                && VersionConstraint::matches(PHP_VERSION, $candidate['php'] ?? '*')) {
+                $updates[$id] = $candidate;
+            }
+        }
+        if ($updates === []) {
+            return ['done'];
+        }
+        ksort($updates);
+        $candidate = reset($updates);
+        $id = $candidate['id'];
+        $target = $candidate['version'];
+        foreach ($operations->all() as $audit) {
+            if (in_array($audit['state'], ['pending', 'running'], true) && !$audit['trusted']
+                && $audit['sha256'] === $candidate['sha256'] && $audit['signature'] === $candidate['signature']) {
+                return ['queued', $id, $target, $audit['id']];
+            }
+        }
+        try {
+            return ['queued', $id, $target, $catalog->install($id, $target)];
+        } catch (ModuleError $error) {
+            return ['rejected', $id, $target, safeModuleError($error->messageKey)];
+        } catch (Throwable) {
+            return ['rejected', $id, $target, 'core.modules.error_operation_failed'];
+        }
+    });
+    echo implode(' ', $result), PHP_EOL;
+} catch (DataScopeBusy) {
+    echo "wait\n";
+} catch (ModuleError $error) {
+    echo 'Could not verify the signed module catalog ('.safeModuleError($error->messageKey).").\n";
+    exit(1);
+} catch (Throwable) {
+    echo "Could not read the installation or its signed HTTPS module catalog.\n";
+    exit(1);
+}
+PHP
+}
+
+wait_module_step() {
+    local deadline=$((SECONDS + 600)) output
+    while ((SECONDS < deadline)); do
+        output=$(module_step "$@") || fail "${output:-Could not reach the running module platform.}"
+        if [[ "$output" != wait ]]; then
+            printf '%s\n' "$output"
+            return 0
+        fi
+        sleep 3
+    done
+    fail 'Timed out waiting for the module worker. See Modules for the operation status and retry the update.'
+}
+
+refresh_module_consumers() {
+    local container stamp installed start container_pid restarted=0 failed=0 readiness_deadline
+    local restarts=()
+    stamp=$(docker exec "$module_app" sh -ec 'if test -f /var/lib/ilogview/modules/installed.json; then stat -c %y /var/lib/ilogview/modules/installed.json; fi')
+    [[ -n "$stamp" ]] || return 0
+    installed=$(date -d "$stamp" +%s%N)
+    for container in "$module_reverb" "$module_live"; do
+        stamp=$(docker inspect --format '{{.State.StartedAt}}' "$container")
+        start=$(date -d "$stamp" +%s%N)
+        if ((start <= installed)); then
+            docker restart "$container" >/dev/null 2>&1 &
+            restarts+=("$!")
+            restarted=1
+        fi
+    done
+    if ((restarted == 0)); then return 0; fi
+    installer_message 'Reloading the module registry in Reverb and Live.\n' 'Ponowne wczytywanie rejestru modułów w Reverb i Live.\n'
+    for container_pid in "${restarts[@]}"; do
+        wait "$container_pid" || failed=1
+    done
+    ((failed == 0)) || fail 'Could not restart all stale live services. Check Docker and run the update again.'
+    readiness_deadline=$((SECONDS + 30))
+    while ((SECONDS < readiness_deadline)); do
+        if docker top "$module_live" -eo pid,args 2>/dev/null | grep -F 'php artisan ilogview:live:work' >/dev/null \
+            && docker exec "$module_app" php -r 'exit(@fsockopen("reverb", 8085, $code, $error, 2) === false ? 1 : 0);' >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 1
+    done
+    fail 'Reverb or Live did not become ready. Check Docker and run the update again.'
+}
+
+update_installed_modules() {
+    local version=$1 services module_app module_reverb module_live reply state module target detail failures=0 changes=0
+    local handled=()
+    if [[ $("${bootstrap[@]}" compare "$version" 0.1.0-beta.26) == older ]]; then return 0; fi
+    services=$("${bootstrap[@]}" module-services "$destination") || fail 'Could not verify the running services for module updates.'
+    read -r module_app module_reverb module_live <<< "$services"
+    while :; do
+        if ! reply=$(wait_module_step "$module_app" "$version" next ${handled[@]+"${handled[@]}"}); then
+            failures=1
+            break
+        fi
+        read -r state module target detail <<< "$reply"
+        case "$state" in
+            done) break ;;
+            blocked)
+                printf '%s\n' 'Finish maintenance or data restoration before updating modules.' >&2
+                failures=1
+                break
+                ;;
+            queued)
+                [[ "$detail" =~ ^[a-f0-9]{32}$ ]] || fail 'The module installer returned an invalid operation ID.'
+                installer_message 'Updating %s to %s (operation %s).\n' 'Aktualizacja %s do %s (operacja %s).\n' "$module" "$target" "$detail"
+                if ! reply=$(wait_module_step "$module_app" "$version" status "$module" "$target" "$detail"); then
+                    failures=1
+                    break
+                fi
+                read -r state module target detail <<< "$reply"
+                ;;
+        esac
+        case "$state" in
+            updated)
+                installer_message 'Updated %s to %s.\n' 'Zaktualizowano %s do %s.\n' "$module" "$target"
+                changes=1
+                ;;
+            rejected)
+                installer_message 'Module %s %s failed (%s). See Modules for details.\n' 'Aktualizacja modułu %s %s nie powiodła się (%s). Szczegóły są w panelu Moduły.\n' "$module" "$target" "$detail" >&2
+                failures=1
+                ;;
+            *) fail 'Unexpected response from the module platform.' ;;
+        esac
+        handled+=("$module")
+    done
+    refresh_module_consumers
+    ((failures == 0)) || fail 'One or more module updates failed. See Modules and retry after correcting the error.'
+    if ((changes == 0)); then
+        installer_message 'No newer compatible versions of installed modules are available.\n' 'Brak nowszych zgodnych wersji zainstalowanych modułów.\n'
+    fi
+    reply=$(wait_module_step "$module_app" "$version" key) || return 1
+    read -r state detail <<< "$reply"
+    case "$state" in
+        key) installer_message 'Dashboard pairing public key: %s\n' 'Klucz publiczny parowania Dashboardów: %s\n' "$detail" ;;
+        done) ;;
+        key-failed) fail 'Could not prepare the Dashboard pairing key. Check storage permissions and the existing key.' ;;
+        blocked) fail 'Finish maintenance or data restoration before preparing the Dashboard pairing key.' ;;
+        *) fail 'Unexpected response from the module platform.' ;;
+    esac
 }
 
 prepare_runtime_args() {
@@ -2088,6 +2329,9 @@ else
             saved_image=$("${bootstrap[@]}" image "$destination")
             if [[ "$live_image" == "$saved_image" && "$live_status" == running && "$live_health" == healthy ]]; then
                 installer_message 'No newer release is available.\n' 'Brak nowszej wersji.\n'
+                acquire_lock
+                [[ $("${bootstrap[@]}" installed "$destination" "$script_path") == "$installed" ]] || fail 'The installed release changed. Run the command again.'
+                update_installed_modules "$installed"
                 exit 0
             fi
             if [[ ( "$live_image" == "$saved_image" || "$live_status" != running ) \

@@ -41,10 +41,10 @@ The installer prints the web panel URL and port. Open that URL and sign in as `a
 
 ## Update
 
-Run the installer from your home directory to check for a Core update. The default installation directory is `~/ilogview`.
+On the Linux host, download the current installer and run it from your home directory. This updates Core and each installed module to the latest compatible version in the signed catalog, including when Core is already up to date. The default installation directory is `~/ilogview`.
 
 ```bash
-cd "$HOME" && bash "$HOME/ilogview/install.sh" --update
+cd "$HOME" && curl -fsSL https://raw.githubusercontent.com/dzikypl/iLogView/main/install.sh -o ilogview-installer.sh && bash ./ilogview-installer.sh --update
 ```
 
 If a newer release is available, the installer shows your current version and the proposed version. Press Enter to cancel, or confirm to continue. It then asks whether to save a rollback copy of your current installation. Press Enter to make the copy. A scheduled or non-interactive check can report the available version. Applying an update requires a terminal.
@@ -59,17 +59,7 @@ To select a specific published release, pass its version.
 cd "$HOME" && bash "$HOME/ilogview/install.sh" --update 0.1.0-beta.26
 ```
 
-### First update with an older installer
-
-If you installed beta.25 or beta.26 with the earlier installer, download the new script **outside** the installation directory and use it for the first update. Keep this copy if your server is already up to date. After the first upgrade with it, use the installed `~/ilogview/install.sh` for subsequent updates. The same external command can resume an earlier update interrupted by a working-directory (`getwd`) error.
-
-```bash
-cd "$HOME" &&
-curl -fsSL -o ilogview-installer.sh https://raw.githubusercontent.com/dzikypl/iLogView/main/install.sh &&
-bash ./ilogview-installer.sh --update --directory "$HOME/ilogview"
-```
-
-For a custom installation directory, replace `"$HOME/ilogview"` with its absolute path.
+For a custom installation directory, append `--directory "/path/to/ilogview"` to the update command. Run the downloaded installer **outside** the installation directory. The same command also resumes an earlier update interrupted by a working-directory (`getwd`) error.
 
 ### Roll back an update
 
@@ -89,7 +79,7 @@ bash "$HOME/ilogview.rollback/install.sh" --rollback --directory "$HOME/ilogview
 
 ## Modules
 
-Open **Modules** (**Moduły** in Polish) in the web panel. From beta.26 the panel checks the signed GitHub catalog for new modules and updates. Choose which packages to install or update. The Core installer keeps your current modules and their data. [Browse the module packages](./modules/).
+Open **Modules** (**Moduły** in Polish) in the web panel to install an optional module for the first time. From beta.26 the panel checks the signed catalog and shows the latest available version of each module. During `--update`, the installer uses the same module worker and backup mechanism as the panel. Enabled modules stay enabled and disabled modules stay disabled. You can repeat the command to finish a failed update. [Browse the module packages](./modules/).
 
 Use a different signed HTTPS catalog by setting `ILOGVIEW_CATALOG_URL` when you run the installer. The choice is saved for future updates. Passing an empty value selects the signed catalog bundled with Core.
 
@@ -105,6 +95,12 @@ ILOGVIEW_CATALOG_URL= bash ~/ilogview/runtime.sh
 ```
 
 Core reports a catalog error if a configured remote source is unavailable. Your installed modules still work.
+
+### Pair an iPhone or iPad with Dashboards
+
+With **Dashboards 1.36.1** installed and enabled, open **Devices**, generate a new pairing QR code and scan it on the iPhone or iPad using iLogView **1.0 (50)** or later. After pairing, the app saves this installation’s public key and uses it to verify the assigned board. An existing pairing with a working key continues to work after the update.
+
+For build **1.0 (49)** or an existing pairing that is missing its key, copy the public key printed by `--update` into **Settings → Server → Dashboard signing key** once on that device. If the module is disabled, enable **Dashboards** under **Modules → Installed**. The private key stays in the server’s storage volume.
 
 ## For developers
 
