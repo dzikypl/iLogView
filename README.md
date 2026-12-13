@@ -2,7 +2,13 @@
 
 iLogView Core keeps a history of your HomeKit readings on a server you run. Pair the iLogView app on your iPhone or iPad to send data. Use the web panel to browse accessories and see how their readings change over time.
 
-The current test release is **v0.1.0-beta.26**. [View the prerelease](https://github.com/dzikypl/iLogView/releases/tag/v0.1.0-beta.26) · [Browse GitHub Releases](https://github.com/dzikypl/iLogView/releases).
+The current test release is **v0.1.0-beta.27**. [View the prerelease](https://github.com/dzikypl/iLogView/releases/tag/v0.1.0-beta.27) · [Browse GitHub Releases](https://github.com/dzikypl/iLogView/releases).
+
+## HomeKit monitoring
+
+With iLogView 1.0 (55) or later, turning on a service on your iPhone or iPad registers it automatically. Under **Devices**, you can pause or resume an accessory or service without losing readings. If another phone monitors that accessory, confirm the transfer on the new phone. Other accessories stay with their current phone.
+
+Under **Accessories**, open an accessory and use the trash button to delete an optional characteristic. Confirming removes its current value, readings and errors. The service switch in iOS turns yellow if only some characteristics remain, or gray when the last one is removed. Turn the service off and back on in iOS to collect all its characteristics again. Deleted readings stay deleted.
 
 ## Requirements
 
@@ -56,7 +62,7 @@ There is one rollback copy per installation, stored beside it (by default `~/ilo
 To select a specific published release, pass its version.
 
 ```bash
-cd "$HOME" && bash "$HOME/ilogview/install.sh" --update 0.1.0-beta.26
+cd "$HOME" && bash "$HOME/ilogview/install.sh" --update 0.1.0-beta.27
 ```
 
 For a custom installation directory, append `--directory "/path/to/ilogview"` to the update command. Run the downloaded installer **outside** the installation directory. The same command also resumes an earlier update interrupted by a working-directory (`getwd`) error.
@@ -88,7 +94,7 @@ cd "$HOME" && ILOGVIEW_CATALOG_URL=https://catalog.example/catalog.json bash "$H
 cd "$HOME" && ILOGVIEW_CATALOG_URL= bash "$HOME/ilogview/install.sh" --update
 ```
 
-On an installed beta.26 system, you can switch to the bundled catalog without downloading a Core release.
+On an installed beta.26 or beta.27 system, you can switch to the bundled catalog without downloading a Core release.
 
 ```bash
 ILOGVIEW_CATALOG_URL= bash ~/ilogview/runtime.sh
