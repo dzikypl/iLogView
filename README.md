@@ -4,6 +4,8 @@ iLogView Core keeps a history of your HomeKit readings on a server you run. Pair
 
 The current test release is **v0.1.0-beta.28**. [View the prerelease](https://github.com/dzikypl/iLogView/releases/tag/v0.1.0-beta.28) · [Browse GitHub Releases](https://github.com/dzikypl/iLogView/releases).
 
+[Install on macOS](#install-on-macos) · [Install on Linux](#install-on-linux) · [Update](#update) · [Roll back](#roll-back-an-update)
+
 ## HomeKit monitoring
 
 With iLogView 1.0 (63), you can use the same HomeKit accessory on several iPhones and iPads. Under **Devices**, name each device and enable its accessories and services. When an accessory cannot be identified uniquely, choose the correct assignment in the panel before enabling it. One monitoring device per home is usually enough. Starting monitoring on several devices can duplicate readings in the shared history.
@@ -12,12 +14,39 @@ Under **Accessories**, open an accessory and use the trash button to delete an o
 
 ## Requirements
 
-- A Linux host on amd64 or arm64.
-- Bash, Python 3.9 or later, curl, and standard Linux utilities including `mktemp`.
+- A Mac with Apple silicon or an Intel processor, or a Linux host on amd64 or arm64.
+- Bash, Python 3.9 or later, curl and `mktemp`.
 - A running local Docker Engine, Docker Buildx, and Docker Compose 2.20 or later.
 - A terminal for the first install, internet access for downloads, and an available TCP port. The default HTTP port is `8080`.
 
 ## Install
+
+### Install on macOS
+
+Your Mac runs the server. The iLogView app on an iPhone or iPad collects HomeKit readings. Keep the Mac awake and Docker running while you use the server.
+
+Start [Docker Desktop for Mac](https://docs.docker.com/desktop/setup/install/mac-install/) or [Colima](https://colima.run/docs/installation/) with the Docker CLI, Compose and Buildx installed. Both run Linux containers for you, so you don't need to set up a separate Linux VM.
+
+We've tested the installer with Colima on Apple silicon. Testing on a physical Intel Mac and with Docker Desktop is still pending.
+
+Open Terminal on the Mac. Download the [macOS installer](./install-macos.sh) and check the requirements.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/dzikypl/iLogView/main/install-macos.sh -o "$HOME/install-macos.sh" &&
+  /bin/bash "$HOME/install-macos.sh" --check
+```
+
+The check is read-only. Install any missing tools, such as [Python 3 for macOS](https://www.python.org/downloads/macos/), then run the check again. If Docker is running but the check can't reach it, use `docker context ls` to confirm that the selected context points to a local Unix socket (`unix://`).
+
+Once the check passes, install the current beta in `~/ilogview`.
+
+```bash
+/bin/bash "$HOME/install-macos.sh" --release 0.1.0-beta.28
+```
+
+At the URL prompt, check the suggested address against your Mac's IP address. In **System Settings → Network**, select Wi-Fi or Ethernet and open **Details → TCP/IP**. [Finish setup and pair your device](#finish-setup-and-pair-your-device).
+
+### Install on Linux
 
 Download the installer on your Linux host.
 
@@ -37,21 +66,33 @@ The check is read-only and lists any missing requirements. Install any missing t
 bash install.sh
 ```
 
-Enter a server URL your iPhone or iPad can reach over the network. If your server's LAN address is `192.168.1.50`, enter `http://192.168.1.50:8080`.
+### Finish setup and pair your device
+
+Enter a server URL your iPhone or iPad can reach on your local network. For example, if the server's IP address is `192.168.1.50`, enter `http://192.168.1.50:8080`. On the phone, `localhost` and `127.0.0.1` refer to the phone itself.
 
 The installer downloads, verifies, and extracts the signed release ZIP inside a Docker container.
 
 Set and confirm the admin password. Use at least 12 characters and at most 72 bytes. In this beta, `Nowe hasło` asks for a new password and `Powtórz hasło` asks you to repeat it.
 
-The installer prints the web panel URL and port. Open that URL and sign in as `admin` with the password you set. In **Devices** (**Urządzenia** in Polish), generate a QR code to pair the iLogView app.
+Open the printed URL in a browser on your computer and sign in as `admin` with the password you set. Before pairing, open the same URL in Safari on the iPhone or iPad. If the login page doesn't load, check that both devices are on the same local network and that the server accepts connections on the chosen port.
+
+In the web panel, open **Devices** (**Urządzenia** in Polish), generate a pairing QR code and scan it in the iLogView app.
 
 ## Update
 
-On the Linux host, download the current installer and run it from your home directory. This updates Core and each installed module to the latest compatible version in the signed catalog, including when Core is already up to date. The default installation directory is `~/ilogview`.
+**On macOS**, the installer saves a copy of itself as `~/ilogview/install.sh`. Use that copy for updates and rollbacks. The `install.sh` at the root of this repository is for Linux.
+
+```bash
+cd "$HOME" && /bin/bash "$HOME/ilogview/install.sh" --update
+```
+
+**On Linux**, download the current Linux installer and run it from your home directory.
 
 ```bash
 cd "$HOME" && curl -fsSL https://raw.githubusercontent.com/dzikypl/iLogView/main/install.sh -o ilogview-installer.sh && bash ./ilogview-installer.sh --update
 ```
+
+On both platforms, `--update` checks for a new Core release and updates installed modules from the signed catalog, including when Core is already up to date. The default installation directory is `~/ilogview`.
 
 If a newer release is available, the installer shows your current version and the proposed version. Press Enter to cancel, or confirm to continue. It then asks whether to save a rollback copy of your current installation. Press Enter to make the copy. A scheduled or non-interactive check can report the available version. Applying an update requires a terminal.
 
@@ -94,7 +135,7 @@ cd "$HOME" && ILOGVIEW_CATALOG_URL=https://catalog.example/catalog.json bash "$H
 cd "$HOME" && ILOGVIEW_CATALOG_URL= bash "$HOME/ilogview/install.sh" --update
 ```
 
-On beta.26 and later, you can switch to the bundled catalog without downloading a Core release.
+On **Linux** with beta.26 or later, you can also switch to the bundled catalog without downloading a Core release. On macOS, use the saved `install.sh` command above with an empty `ILOGVIEW_CATALOG_URL`.
 
 ```bash
 ILOGVIEW_CATALOG_URL= bash ~/ilogview/runtime.sh
