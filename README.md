@@ -2,11 +2,11 @@
 
 iLogView Core keeps a history of your HomeKit readings on a server you run. Pair the iLogView app on your iPhone or iPad to send data. Use the web panel to browse accessories and see how their readings change over time.
 
-The current test release is **v0.1.0-beta.27**. [View the prerelease](https://github.com/dzikypl/iLogView/releases/tag/v0.1.0-beta.27) · [Browse GitHub Releases](https://github.com/dzikypl/iLogView/releases).
+The current test release is **v0.1.0-beta.28**. [View the prerelease](https://github.com/dzikypl/iLogView/releases/tag/v0.1.0-beta.28) · [Browse GitHub Releases](https://github.com/dzikypl/iLogView/releases).
 
 ## HomeKit monitoring
 
-With iLogView 1.0 (55) or later, turning on a service on your iPhone or iPad registers it automatically. Under **Devices**, you can pause or resume an accessory or service without losing readings. If another phone monitors that accessory, confirm the transfer on the new phone. Other accessories stay with their current phone.
+With iLogView 1.0 (63), you can use the same HomeKit accessory on several iPhones and iPads. Under **Devices**, name each device and enable its accessories and services. When an accessory cannot be identified uniquely, choose the correct assignment in the panel before enabling it. One monitoring device per home is usually enough. Starting monitoring on several devices can duplicate readings in the shared history.
 
 Under **Accessories**, open an accessory and use the trash button to delete an optional characteristic. Confirming removes its current value, readings and errors. The service switch in iOS turns yellow if only some characteristics remain, or gray when the last one is removed. Turn the service off and back on in iOS to collect all its characteristics again. Deleted readings stay deleted.
 
@@ -62,7 +62,7 @@ There is one rollback copy per installation, stored beside it (by default `~/ilo
 To select a specific published release, pass its version.
 
 ```bash
-cd "$HOME" && bash "$HOME/ilogview/install.sh" --update 0.1.0-beta.27
+cd "$HOME" && bash "$HOME/ilogview/install.sh" --update 0.1.0-beta.28
 ```
 
 For a custom installation directory, append `--directory "/path/to/ilogview"` to the update command. Run the downloaded installer **outside** the installation directory. The same command also resumes an earlier update interrupted by a working-directory (`getwd`) error.
@@ -94,7 +94,7 @@ cd "$HOME" && ILOGVIEW_CATALOG_URL=https://catalog.example/catalog.json bash "$H
 cd "$HOME" && ILOGVIEW_CATALOG_URL= bash "$HOME/ilogview/install.sh" --update
 ```
 
-On an installed beta.26 or beta.27 system, you can switch to the bundled catalog without downloading a Core release.
+On beta.26 and later, you can switch to the bundled catalog without downloading a Core release.
 
 ```bash
 ILOGVIEW_CATALOG_URL= bash ~/ilogview/runtime.sh
@@ -104,9 +104,15 @@ Core reports a catalog error if a configured remote source is unavailable. Your 
 
 ### Pair an iPhone or iPad with Dashboards
 
-With **Dashboards 1.36.1** installed and enabled, open **Devices**, generate a new pairing QR code and scan it on the iPhone or iPad using iLogView **1.0 (50)** or later. After pairing, the app saves this installation’s public key and uses it to verify the assigned board. An existing pairing with a working key continues to work after the update.
+With **Dashboards 1.41.3** installed and enabled, open **Devices**, generate a new pairing QR code and scan it on the iPhone or iPad using iLogView **1.0 (50)** or later. After pairing, the app saves this installation’s public key and uses it to verify the assigned board. An existing pairing with a working key continues to work after the update.
 
 For build **1.0 (49)** or an existing pairing that is missing its key, copy the public key printed by `--update` into **Settings → Server → Dashboard signing key** once on that device. If the module is disabled, enable **Dashboards** under **Modules → Installed**. The private key stays in the server’s storage volume.
+
+### Cameras and offline dashboards
+
+Use iLogView 1.0 (63) for these features. In the web editor, add a **Camera** widget and choose a HomeKit camera enabled on the target device or configure an RTSP, HLS or MJPEG stream over a secure connection to the panel. You can set a HomeKit event to open the camera full screen for 1–300 seconds.
+
+Open the published board once while connected. If the server goes offline, the app keeps the board and uses local HomeKit readings, controls and reachable cameras. History, server data and scheduled board changes resume when the server returns. A device learns of revoked server access when it reconnects.
 
 ## For developers
 
