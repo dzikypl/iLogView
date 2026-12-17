@@ -2,7 +2,7 @@
 
 iLogView Core keeps a history of your HomeKit readings on a server you run. Pair the iLogView app on your iPhone or iPad to send data. Use the web panel to browse accessories and see how their readings change over time.
 
-The current test release is **v0.1.0-beta.28**. [View the prerelease](https://github.com/dzikypl/iLogView/releases/tag/v0.1.0-beta.28) · [Browse GitHub Releases](https://github.com/dzikypl/iLogView/releases).
+The current test release is **v0.1.0-beta.29**. [View the prerelease](https://github.com/dzikypl/iLogView/releases/tag/v0.1.0-beta.29) · [Browse GitHub Releases](https://github.com/dzikypl/iLogView/releases).
 
 [Install on macOS](#install-on-macos) · [Install on Linux](#install-on-linux) · [Update](#update) · [Roll back](#roll-back-an-update)
 
@@ -41,7 +41,7 @@ The check is read-only. Install any missing tools, such as [Python 3 for macOS](
 Once the check passes, install the current beta in `~/ilogview`.
 
 ```bash
-/bin/bash "$HOME/install-macos.sh" --release 0.1.0-beta.28
+/bin/bash "$HOME/install-macos.sh" --release 0.1.0-beta.29
 ```
 
 At the URL prompt, check the suggested address against your Mac's IP address. In **System Settings → Network**, select Wi-Fi or Ethernet and open **Details → TCP/IP**. [Finish setup and pair your device](#finish-setup-and-pair-your-device).
@@ -92,7 +92,7 @@ cd "$HOME" && /bin/bash "$HOME/ilogview/install.sh" --update
 cd "$HOME" && curl -fsSL https://raw.githubusercontent.com/dzikypl/iLogView/main/install.sh -o ilogview-installer.sh && bash ./ilogview-installer.sh --update
 ```
 
-On both platforms, `--update` checks for a new Core release and updates installed modules from the signed catalog, including when Core is already up to date. The default installation directory is `~/ilogview`.
+On both platforms, run `--update` once to update Core and all installed modules with compatible updates in your signed catalog. The installer also checks modules when Core is already up to date. It keeps each module enabled or disabled as before. To install an optional module for the first time, open **Modules** in the web panel. The default installation directory is `~/ilogview`.
 
 If a newer release is available, the installer shows your current version and the proposed version. Press Enter to cancel, or confirm to continue. It then asks whether to save a rollback copy of your current installation. Press Enter to make the copy. A scheduled or non-interactive check can report the available version. Applying an update requires a terminal.
 
@@ -103,7 +103,7 @@ There is one rollback copy per installation, stored beside it (by default `~/ilo
 To select a specific published release, pass its version.
 
 ```bash
-cd "$HOME" && bash "$HOME/ilogview/install.sh" --update 0.1.0-beta.28
+cd "$HOME" && bash "$HOME/ilogview/install.sh" --update 0.1.0-beta.29
 ```
 
 For a custom installation directory, append `--directory "/path/to/ilogview"` to the update command. Run the downloaded installer **outside** the installation directory. The same command also resumes an earlier update interrupted by a working-directory (`getwd`) error.
@@ -126,7 +126,7 @@ bash "$HOME/ilogview.rollback/install.sh" --rollback --directory "$HOME/ilogview
 
 ## Modules
 
-Open **Modules** (**Moduły** in Polish) in the web panel to install an optional module for the first time. From beta.26 the panel checks the signed catalog and shows the latest available version of each module. During `--update`, the installer uses the same module worker and backup mechanism as the panel. Enabled modules stay enabled and disabled modules stay disabled. You can repeat the command to finish a failed update. [Browse the module packages](./modules/).
+After the update, check the installed versions under **Modules** (**Moduły** in Polish). With the default catalog, an existing Dashboards installation should show **1.50.0**. If a module update fails, resolve the reported problem and run `--update` again. [Browse the module packages](./modules/).
 
 Use a different signed HTTPS catalog by setting `ILOGVIEW_CATALOG_URL` when you run the installer. The choice is saved for future updates. Passing an empty value selects the signed catalog bundled with Core.
 
@@ -145,7 +145,7 @@ Core reports a catalog error if a configured remote source is unavailable. Your 
 
 ### Pair an iPhone or iPad with Dashboards
 
-With **Dashboards 1.41.3** installed and enabled, open **Devices**, generate a new pairing QR code and scan it on the iPhone or iPad using iLogView **1.0 (50)** or later. After pairing, the app saves this installation’s public key and uses it to verify the assigned board. An existing pairing with a working key continues to work after the update.
+With **Dashboards 1.50.0** installed and enabled, open **Devices**, generate a new pairing QR code and scan it on the iPhone or iPad using iLogView **1.0 (50)** or later. After pairing, the app saves this installation’s public key and uses it to verify the assigned board. An existing pairing with a working key continues to work after the update.
 
 For build **1.0 (49)** or an existing pairing that is missing its key, copy the public key printed by `--update` into **Settings → Server → Dashboard signing key** once on that device. If the module is disabled, enable **Dashboards** under **Modules → Installed**. The private key stays in the server’s storage volume.
 
