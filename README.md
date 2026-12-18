@@ -2,7 +2,7 @@
 
 iLogView Core keeps a history of your HomeKit readings on a server you run. Pair the iLogView app on your iPhone or iPad to send data. Use the web panel to browse accessories and see how their readings change over time.
 
-The current test release is **v0.1.0-beta.30**. [View the prerelease](https://github.com/dzikypl/iLogView/releases/tag/v0.1.0-beta.30) · [Browse GitHub Releases](https://github.com/dzikypl/iLogView/releases).
+The current test release is **v0.1.0-beta.31**. [View the prerelease](https://github.com/dzikypl/iLogView/releases/tag/v0.1.0-beta.31) · [Browse GitHub Releases](https://github.com/dzikypl/iLogView/releases).
 
 [Install on macOS](#install-on-macos) · [Install on Linux](#install-on-linux) · [Update](#update) · [Roll back](#roll-back-an-update)
 
@@ -11,6 +11,12 @@ The current test release is **v0.1.0-beta.30**. [View the prerelease](https://gi
 With iLogView 1.0 (63), you can use the same HomeKit accessory on several iPhones and iPads. Under **Devices**, name each device and enable its accessories and services. When an accessory cannot be identified uniquely, choose the correct assignment in the panel before enabling it. One monitoring device per home is usually enough. Starting monitoring on several devices can duplicate readings in the shared history.
 
 Under **Accessories**, open an accessory and use the trash button to delete an optional characteristic. Confirming removes its current value, readings and errors. The service switch in iOS turns yellow if only some characteristics remain, or gray when the last one is removed. Turn the service off and back on in iOS to collect all its characteristics again. Deleted readings stay deleted.
+
+### Scenes and automations
+
+Update the server to **beta.31** and use iLogView **1.0 (69)** in TestFlight. On the iPhone or iPad, choose a home and turn on scene sync or logging in Settings. You can leave all accessories unselected. Excluding a scene stops future sync and logging for that scene. Previous history stays on the server.
+
+Open **Data → Scenes** to see observed scene runs. The server stores when a scene ran, without its list of actions. If two devices report the same run, each contributes an entry. **Data → Automations** shows updates reported by HomeKit. An edit can also trigger an update, so an entry does not confirm that an automation ran.
 
 ## Requirements
 
@@ -43,7 +49,7 @@ The check is read-only. Install any missing tools it lists, then run the check a
 Once the check passes, install the current beta in `~/ilogview`.
 
 ```bash
-/bin/bash "$HOME/install-macos.sh" --release 0.1.0-beta.30
+/bin/bash "$HOME/install-macos.sh" --release 0.1.0-beta.31
 ```
 
 At the URL prompt, check the suggested address against your Mac's IP address. In **System Settings → Network**, select Wi-Fi or Ethernet and open **Details → TCP/IP**. [Finish setup and pair your device](#finish-setup-and-pair-your-device).
@@ -105,7 +111,7 @@ There is one rollback copy per installation, stored beside it (by default `~/ilo
 To select a specific published release, pass its version.
 
 ```bash
-cd "$HOME" && bash "$HOME/ilogview/install.sh" --update 0.1.0-beta.30
+cd "$HOME" && bash "$HOME/ilogview/install.sh" --update 0.1.0-beta.31
 ```
 
 For a custom installation directory, append `--directory "/path/to/ilogview"` to the update command. Run the downloaded installer **outside** the installation directory. The same command also resumes an earlier update interrupted by a working-directory (`getwd`) error.
@@ -128,7 +134,7 @@ bash "$HOME/ilogview.rollback/install.sh" --rollback --directory "$HOME/ilogview
 
 ## Modules
 
-After the update, check the installed versions under **Modules** (**Moduły** in Polish). With the default catalog, an existing Dashboards installation should show **1.52.0**. If a module update fails, resolve the reported problem and run `--update` again. [Browse the module packages](./modules/).
+After the update, check the installed versions under **Modules** (**Moduły** in Polish). With the default catalog, an existing Dashboards installation should show **1.53.0**. If a module update fails, resolve the reported problem and run `--update` again. [Browse the module packages](./modules/).
 
 Use a different signed HTTPS catalog by setting `ILOGVIEW_CATALOG_URL` when you run the installer. The choice is saved for future updates. Passing an empty value selects the signed catalog bundled with Core.
 
@@ -147,13 +153,19 @@ Core reports a catalog error if a configured remote source is unavailable. Your 
 
 ### Design dashboards with an AI agent
 
-Enable **Dashboards 1.52.0** first. Then install and enable **MCP 1.3.1** under **Modules** and open **MCP** to connect your agent. The agent can edit drafts and review previews with sample data. Review custom widgets before activating them, as they can contain JavaScript. Only you can activate those widgets and publish the dashboard.
+Enable **Dashboards 1.53.0** first. Then install and enable **MCP 1.3.1** under **Modules** and open **MCP** to connect your agent. The agent can edit drafts and review previews with sample data. Review custom widgets before activating them, as they can contain JavaScript. Only you can activate those widgets and publish the dashboard.
 
 ### Pair an iPhone or iPad with Dashboards
 
-With **Dashboards 1.52.0** installed and enabled, open **Devices**, generate a new pairing QR code and scan it on the iPhone or iPad using iLogView **1.0 (50)** or later. After pairing, the app saves this installation’s public key and uses it to verify the assigned board. An existing pairing with a working key continues to work after the update.
+With **Dashboards 1.53.0** installed and enabled, open **Devices**, generate a new pairing QR code and scan it on the iPhone or iPad using iLogView **1.0 (50)** or later. After pairing, the app saves this installation’s public key and uses it to verify the assigned board. An existing pairing with a working key continues to work after the update.
 
 For build **1.0 (49)** or an existing pairing that is missing its key, copy the public key printed by `--update` into **Settings → Server → Dashboard signing key** once on that device. If the module is disabled, enable **Dashboards** under **Modules → Installed**. The private key stays in the server’s storage volume.
+
+### Dashboard actions
+
+With iLogView **1.0 (69)** and **Dashboards 1.53.0**, choose a synced HomeKit scene for a Switch, Light, Device or switch column button. Each press runs the scene once. For Apple Shortcuts, enter the exact name of a shortcut on the paired device.
+
+In **Camera → Action button**, choose an accessory or scene and place the button on the left, in the center or on the right. Choose a tap, confirmation or hold. Hold times use whole seconds starting at 1. On the full-screen camera, release before the ring closes to cancel. Publish the board to try the action on your device. The web preview leaves controls inactive.
 
 ### Cameras and offline dashboards
 
