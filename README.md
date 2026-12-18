@@ -2,7 +2,7 @@
 
 iLogView Core keeps a history of your HomeKit readings on a server you run. Pair the iLogView app on your iPhone or iPad to send data. Use the web panel to browse accessories and see how their readings change over time.
 
-The current test release is **v0.1.0-beta.29**. [View the prerelease](https://github.com/dzikypl/iLogView/releases/tag/v0.1.0-beta.29) · [Browse GitHub Releases](https://github.com/dzikypl/iLogView/releases).
+The current test release is **v0.1.0-beta.30**. [View the prerelease](https://github.com/dzikypl/iLogView/releases/tag/v0.1.0-beta.30) · [Browse GitHub Releases](https://github.com/dzikypl/iLogView/releases).
 
 [Install on macOS](#install-on-macos) · [Install on Linux](#install-on-linux) · [Update](#update) · [Roll back](#roll-back-an-update)
 
@@ -15,9 +15,11 @@ Under **Accessories**, open an accessory and use the trash button to delete an o
 ## Requirements
 
 - A Mac with Apple silicon or an Intel processor, or a Linux host on amd64 or arm64.
-- Bash, Python 3.9 or later, curl and `mktemp`.
+- Bash, curl and `mktemp`. If Python 3.9 or later is unavailable, the installer also uses `tar`, `stat` and either `shasum` or `sha256sum`.
 - A running local Docker Engine, Docker Buildx, and Docker Compose 2.20 or later.
 - A terminal for the first install, internet access for downloads, and an available TCP port. The default HTTP port is `8080`.
+
+The installer uses a local Python interpreter if available. Otherwise it downloads a standalone interpreter for your platform and checks its SHA-256 digest before running it. It keeps the verified archive in `~/.ilogview-installer-cache` for offline rollback. Chromium and Node.js run inside the separate preview container. You can leave the host's Python and browser installations unchanged.
 
 ## Install
 
@@ -36,12 +38,12 @@ curl -fsSL https://raw.githubusercontent.com/dzikypl/iLogView/main/install-macos
   /bin/bash "$HOME/install-macos.sh" --check
 ```
 
-The check is read-only. Install any missing tools, such as [Python 3 for macOS](https://www.python.org/downloads/macos/), then run the check again. If Docker is running but the check can't reach it, use `docker context ls` to confirm that the selected context points to a local Unix socket (`unix://`).
+The check is read-only. Install any missing tools it lists, then run the check again. If Docker is running but the check can't reach it, use `docker context ls` to confirm that the selected context points to a local Unix socket (`unix://`).
 
 Once the check passes, install the current beta in `~/ilogview`.
 
 ```bash
-/bin/bash "$HOME/install-macos.sh" --release 0.1.0-beta.29
+/bin/bash "$HOME/install-macos.sh" --release 0.1.0-beta.30
 ```
 
 At the URL prompt, check the suggested address against your Mac's IP address. In **System Settings → Network**, select Wi-Fi or Ethernet and open **Details → TCP/IP**. [Finish setup and pair your device](#finish-setup-and-pair-your-device).
@@ -80,7 +82,7 @@ In the web panel, open **Devices** (**Urządzenia** in Polish), generate a pairi
 
 ## Update
 
-**On macOS**, the installer saves a copy of itself as `~/ilogview/install.sh`. Use that copy for updates and rollbacks. The `install.sh` at the root of this repository is for Linux.
+**On macOS**, the first update that adds the preview service requires the current [macOS installer](./install-macos.sh). Download it to your home directory and run `cd "$HOME" && /bin/bash "$HOME/install-macos.sh" --update`. Older installers cannot verify the additional files. For later updates and rollbacks, use the saved copy in `~/ilogview/install.sh`. The `install.sh` at the root of this repository is for Linux.
 
 ```bash
 cd "$HOME" && /bin/bash "$HOME/ilogview/install.sh" --update
@@ -96,14 +98,14 @@ On both platforms, run `--update` once to update Core and all installed modules 
 
 If a newer release is available, the installer shows your current version and the proposed version. Press Enter to cancel, or confirm to continue. It then asks whether to save a rollback copy of your current installation. Press Enter to make the copy. A scheduled or non-interactive check can report the available version. Applying an update requires a terminal.
 
-The installer prepares the new image while your panel is running. It saves the previous Docker image and stops the services while copying the database, settings, installed modules and application files in storage. The panel is unavailable while services stop, data is copied and the new version starts. The copy also includes the installation's managed HTTPS certificates and configuration when present. Allow enough disk space for the new copy alongside the existing one. If the requested copy fails, the installer reports the error and restarts the services that were running.
+The installer prepares the application and preview images while your panel is running. If you request a rollback copy, it saves the previous application image and the preview image when present. It stops the services while copying the database, settings, installed modules and application files in storage. The panel is unavailable while services stop, data is copied and the new version starts. The copy also includes the installation's managed HTTPS certificates and configuration when present. Allow enough disk space for the new copy alongside the existing one. If the requested copy fails, the installer reports the error and restarts the services that were running.
 
 There is one rollback copy per installation, stored beside it (by default `~/ilogview.rollback/`). It contains your HomeKit data and application key. Its directories have mode `0700` and its saved files `0600`. If you skip the copy, the installer names any existing copy that it will remove after the update succeeds. You will then have no rollback copy for this update.
 
 To select a specific published release, pass its version.
 
 ```bash
-cd "$HOME" && bash "$HOME/ilogview/install.sh" --update 0.1.0-beta.29
+cd "$HOME" && bash "$HOME/ilogview/install.sh" --update 0.1.0-beta.30
 ```
 
 For a custom installation directory, append `--directory "/path/to/ilogview"` to the update command. Run the downloaded installer **outside** the installation directory. The same command also resumes an earlier update interrupted by a working-directory (`getwd`) error.
@@ -126,7 +128,7 @@ bash "$HOME/ilogview.rollback/install.sh" --rollback --directory "$HOME/ilogview
 
 ## Modules
 
-After the update, check the installed versions under **Modules** (**Moduły** in Polish). With the default catalog, an existing Dashboards installation should show **1.50.0**. If a module update fails, resolve the reported problem and run `--update` again. [Browse the module packages](./modules/).
+After the update, check the installed versions under **Modules** (**Moduły** in Polish). With the default catalog, an existing Dashboards installation should show **1.52.0**. If a module update fails, resolve the reported problem and run `--update` again. [Browse the module packages](./modules/).
 
 Use a different signed HTTPS catalog by setting `ILOGVIEW_CATALOG_URL` when you run the installer. The choice is saved for future updates. Passing an empty value selects the signed catalog bundled with Core.
 
@@ -143,9 +145,13 @@ ILOGVIEW_CATALOG_URL= bash ~/ilogview/runtime.sh
 
 Core reports a catalog error if a configured remote source is unavailable. Your installed modules still work.
 
+### Design dashboards with an AI agent
+
+Enable **Dashboards 1.52.0** first. Then install and enable **MCP 1.3.1** under **Modules** and open **MCP** to connect your agent. The agent can edit drafts and review previews with sample data. Review custom widgets before activating them, as they can contain JavaScript. Only you can activate those widgets and publish the dashboard.
+
 ### Pair an iPhone or iPad with Dashboards
 
-With **Dashboards 1.50.0** installed and enabled, open **Devices**, generate a new pairing QR code and scan it on the iPhone or iPad using iLogView **1.0 (50)** or later. After pairing, the app saves this installation’s public key and uses it to verify the assigned board. An existing pairing with a working key continues to work after the update.
+With **Dashboards 1.52.0** installed and enabled, open **Devices**, generate a new pairing QR code and scan it on the iPhone or iPad using iLogView **1.0 (50)** or later. After pairing, the app saves this installation’s public key and uses it to verify the assigned board. An existing pairing with a working key continues to work after the update.
 
 For build **1.0 (49)** or an existing pairing that is missing its key, copy the public key printed by `--update` into **Settings → Server → Dashboard signing key** once on that device. If the module is disabled, enable **Dashboards** under **Modules → Installed**. The private key stays in the server’s storage volume.
 
